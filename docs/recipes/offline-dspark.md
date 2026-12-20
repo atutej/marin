@@ -77,6 +77,51 @@ ranks. Run `--stage prepare` on CPU
 to stage an uncached Hub teacher. Planning and preflight check the promoted
 vLLM wheel against the recipe's source pin.
 
+## Train from tokenized SFT stores
+
+A recipe can read the tokenized Levanter stores of an SFT run instead of a chat mix. Set `stores` in
+place of `data`. Both teachers can use the same stores when they share the stores' tokenizer.
+
+```json
+{
+  "teacher": {
+    "family": "snowball",
+    "source": "hf://<org>/<model>@<full commit>"
+  },
+  "stores": {
+    "manifest": "<path or object storage URI of the store manifest>",
+    "train_tokens": 10000000000,
+    "validation_rows": 4000
+  },
+  "max_steps": 100000,
+  "teacher_replicas": 4,
+  "trainer_ranks": 2,
+  "draft_layers": 3,
+  "draft_intermediate_size": 7936
+}
+```
+
+The manifest is a JSON file whose `stores` object maps each store name to its `cache_path` and
+`tokenizer`. All stores must share one tokenizer, and it must match the teacher's: the same vocabulary size,
+EOS token and assistant header. Preparation fails otherwise, because the stored token IDs are only valid
+for that tokenizer. Set `teacher.tokenizer_source` when the teacher export stores its tokenizer separately.
+
+The stores keep only token IDs. Preparation recovers the supervised tokens from the chat template. It
+derives the assistant header from the template's generation prompt, then supervises every token from each
+header up to the next message start, including the closing token. System, user and tool messages are not
+supervised. The EOS that tokenization appends after the last turn stays in the input but is not supervised,
+because generation stops at the closing token and never reaches it.
+
+`train_tokens` is the number of stored tokens to read, counted before clipping to `max_sequence_length`.
+Rows are taken at even spacing from every store, in proportion to its size, so the sample keeps the mix's
+proportions. `validation_rows` conversations form the validation split. A conversation is held out when the
+hash of its prompt, the tokens before its first assistant header, falls in the held-out share, so no training
+conversation shares a prompt with a validation one. Held-out conversations beyond `validation_rows` are
+dropped. Preparation fails if the sample has fewer held-out conversations than `validation_rows`.
+
+Preflight reports the shard count, the sampled share and the held-out share. Choose `teacher_replicas` and
+`trainer_ranks` for the hardware. A worker holds all its GPUs on one node.
+
 ## Prepare the Mochi agentic smoke mix
 
 The preset binds the retained BF16 Mochi Hero SFT step 400,407 export and the

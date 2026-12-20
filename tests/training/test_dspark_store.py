@@ -1,0 +1,219 @@
+# Copyright The Marin Authors
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+from pathlib import Path
+
+import datasets
+import numpy as np
+import pytest
+from levanter.models.snowball import GRUG_MOE_ARCHITECTURE
+from levanter.store.cache import consolidate_shard_cache_ledgers, write_levanter_cache
+from levanter.tokenizers import MarinTokenizer, load_tokenizer
+from marin.training.drafting.dspark_data import (
+    EMBEDDING,
+    FINAL_NORM,
+    GATE_DOWN,
+    GATE_UP,
+    GRUG_MASK_TOKEN,
+    LM_HEAD,
+    STORE_EXEMPLAR,
+    DraftDataConfig,
+    GrugShape,
+    TokenizedStores,
+    assistant_header,
+    assistant_mask,
+    prepare_store_data,
+)
+from safetensors.numpy import save_file
+from tokenizers import AddedToken, Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PreTrainedTokenizerFast
+
+START, END, EOS = "<|start|>", "<|end|>", "<|eos|>"
+PROMPTS = [f"p{index}" for index in range(40)]
+ANSWERS = ["a0", "a1", "a2"]
+WORDS = (
+    "[UNK]", START, END, "system", "user", "assistant", "question", "answer", "done", "hello", "world", "held",
+    EOS, GRUG_MASK_TOKEN, *PROMPTS, *ANSWERS,
+)  # fmt: skip
+TEMPLATE = (
+    "{% for m in messages %}" + START + " {{ m.role }} {{ m.content }} " + END + " {% endfor %}"
+    "{% if add_generation_prompt %}" + START + " assistant{% endif %}"
+)
+HIDDEN, LAYERS = 16, 4
+
+
+def _save_tokenizer(root: Path, words: tuple[str, ...]) -> None:
+    tokenizer = Tokenizer(WordLevel({word: index for index, word in enumerate(words)}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = WhitespaceSplit()
+    tokenizer.add_special_tokens([AddedToken(START, special=True), AddedToken(END, special=True)])
+    hf = PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="[UNK]", eos_token=EOS)
+    hf.chat_template = TEMPLATE
+    hf.save_pretrained(root)
+
+
+@pytest.fixture
+def teacher(tmp_path: Path) -> Path:
+    """A toy Grug export whose tokenizer renders chat with message-start tokens."""
+    root = tmp_path / "teacher"
+    root.mkdir()
+    _save_tokenizer(root, WORDS)
+    vocab = len(WORDS)
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "grug_moe",
+                "architectures": [GRUG_MOE_ARCHITECTURE],
+                "hidden_size": HIDDEN,
+                "num_hidden_layers": LAYERS,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "vocab_size": vocab,
+                "max_position_embeddings": 64,
+                "initializer_range": 0.02,
+                "rms_norm_eps": 1e-5,
+            }
+        )
+    )
+    weights = {
+        EMBEDDING: np.ones((vocab, HIDDEN), dtype=np.float32),
+        LM_HEAD: np.ones((vocab, HIDDEN), dtype=np.float32),
+        FINAL_NORM: np.ones((HIDDEN,), dtype=np.float32),
+        GATE_DOWN: np.full((2, HIDDEN), 0.25, dtype=np.float32),
+        GATE_UP: np.full((HIDDEN, 2), 0.5, dtype=np.float32),
+        **{f"model.layers.{i}.input_layernorm.weight": np.ones((HIDDEN,), dtype=np.float32) for i in range(LAYERS)},
+    }
+    save_file(weights, root / "model.safetensors")
+    return root
+
+
+@pytest.fixture
+def tokenizer(teacher: Path) -> MarinTokenizer:
+    return load_tokenizer(str(teacher))
+
+
+@pytest.fixture
+def config() -> DraftDataConfig:
+    shape = GrugShape(HIDDEN, LAYERS, 2, 1, 8, len(WORDS))
+    return DraftDataConfig(shape=shape, mask_token_id=WORDS.index(GRUG_MASK_TOKEN), max_sequence_length=32)
+
+
+def _render(tokenizer: MarinTokenizer, *turns: tuple[str, str]) -> np.ndarray:
+    messages = [{"role": role, "content": content} for role, content in turns]
+    return np.asarray(tokenizer.apply_chat_template(messages, tokenize=True), dtype=np.int32)
+
+
+def test_mask_selects_only_assistant_replies_of_a_rendered_conversation(tokenizer: MarinTokenizer) -> None:
+    ids = _render(
+        tokenizer,
+        ("system", "system"),
+        ("user", "question"),
+        ("assistant", "answer done"),
+        ("user", "hello"),
+        ("assistant", "world"),
+    )
+
+    mask = assistant_mask(ids, assistant_header(tokenizer))
+
+    assert ids[mask].tolist() == tokenizer.encode(f"answer done {END} world {END}")
+
+
+def test_mask_keeps_a_reply_that_is_cut_off_before_its_closing_token(tokenizer: MarinTokenizer) -> None:
+    ids = _render(tokenizer, ("user", "question"), ("assistant", "answer done"))[:-2]
+
+    mask = assistant_mask(ids, assistant_header(tokenizer))
+
+    assert ids[mask].tolist() == tokenizer.encode("answer")
+
+
+def test_conversation_without_an_assistant_turn_has_no_supervised_tokens(tokenizer: MarinTokenizer) -> None:
+    ids = _render(tokenizer, ("system", "system"), ("user", "question"))
+
+    assert not assistant_mask(ids, assistant_header(tokenizer)).any()
+
+
+def _write_stores(root: Path, tokenizer: MarinTokenizer, tokenizer_path: str) -> str:
+    """Write two Levanter stores holding three replies to each of 40 prompts, and return their manifest."""
+    eos = tokenizer.encode(EOS)
+    conversations = [
+        np.asarray(
+            [*_render(tokenizer, ("system", "system"), ("user", prompt), ("assistant", answer)), *eos], dtype=np.int32
+        )
+        for prompt in PROMPTS
+        for answer in ANSWERS
+    ]
+    records = {}
+    for number, name in enumerate(("alpha", "beta")):
+        train = root / name / "train"
+        shard = str(train / "part-00000-of-00001")
+        write_levanter_cache(({"input_ids": ids} for ids in conversations[number::2]), shard, metadata={}, batch_size=16)
+        consolidate_shard_cache_ledgers([shard], str(train), STORE_EXEMPLAR)
+        records[name] = {"cache_path": str(root / name), "tokenizer": tokenizer_path}
+    manifest = root / "manifest.json"
+    manifest.write_text(json.dumps({"stores": records}))
+    return str(manifest)
+
+
+def _prepare(
+    tmp_path: Path, teacher: Path, config: DraftDataConfig, manifest: str, *, train_tokens: int, validation_rows: int
+) -> tuple[datasets.Dataset, dict]:
+    output = tmp_path / "output"
+    prepare_store_data(
+        output=str(output),
+        teacher=str(teacher),
+        teacher_subdirectory="",
+        stores=TokenizedStores(manifest, train_tokens=train_tokens, validation_rows=validation_rows),
+        config=config,
+    )
+    rows = datasets.load_from_disk(str(output / "prepared" / "dataset"))
+    return rows, json.loads((output / "prepared" / "splits.json").read_text())
+
+
+def test_store_data_holds_out_whole_prompts_and_supervises_only_replies(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig
+) -> None:
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
+
+    rows, splits = _prepare(tmp_path, teacher, config, manifest, train_tokens=10**9, validation_rows=5)
+
+    train, validation = splits["train"], splits["validation"]
+    assert validation == 5
+    assert len(rows) == train + validation
+    # A prompt is the system and user messages: the first eight tokens of every row.
+    prompts = [tuple(row["input_ids"][:8].tolist()) for row in rows]
+    assert set(prompts[:train]).isdisjoint(prompts[train:])
+    eos, end = tokenizer.encode(EOS)[0], tokenizer.encode(END)[0]
+    for row in rows:
+        ids, mask = row["input_ids"].tolist(), row["loss_mask"].tolist()
+        assert ids[-1] == eos
+        assert not mask[-1]
+        supervised = [token for token, marked in zip(ids, mask, strict=True) if marked]
+        assert len(supervised) == 2  # one answer token and its closing token
+        assert supervised[-1] == end
+
+
+def test_store_data_reads_about_the_requested_number_of_tokens(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig
+) -> None:
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
+    row_tokens = 13  # system, user and assistant messages of 4 tokens each, plus the EOS
+
+    _, splits = _prepare(tmp_path, teacher, config, manifest, train_tokens=50 * row_tokens, validation_rows=3)
+
+    assert splits["validation"] == 3
+    assert splits["train"] + splits["validation"] <= 50
+
+
+def test_store_data_refuses_a_teacher_tokenizer_that_differs_from_the_stores(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig
+) -> None:
+    other = tmp_path / "other-tokenizer"
+    other.mkdir()
+    _save_tokenizer(other, (*WORDS, "extra"))
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(other))
+
+    with pytest.raises(ValueError, match="tokenizer"):
+        _prepare(tmp_path, teacher, config, manifest, train_tokens=10**9, validation_rows=5)

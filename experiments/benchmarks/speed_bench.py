@@ -5,8 +5,9 @@
 
 Serves one evaluation-catalog model twice, first as its catalog entry describes it and then with the given DSpark
 draft, and sends every turn of all 880 SPEED-Bench samples to each server once. The speedup is the ratio of the two
-servers' generation throughput, read from vLLM's token counters, at the same client concurrency. Acceptance length
-per category comes from vLLM's per-request speculative-decoding metrics through ``aiperf speed-bench-report``.
+arms' output token throughput as AIPerf measures it, at the same client concurrency; vLLM's own generation
+throughput is recorded beside it as a cross-check. Acceptance length per category comes from vLLM's per-request
+speculative-decoding metrics through ``aiperf speed-bench-report``.
 Run it as an Iris CPU job, as ``docs/recipes/offline-dspark.md`` shows; it starts each server as a child job. The
 output directory receives each arm's AIPerf artifacts, its acceptance report, and ``summary.json``.
 
@@ -45,9 +46,12 @@ logger = logging.getLogger(__name__)
 AIPERF_REQUIREMENT = "aiperf==0.15.0"
 # The nvidia/SPEED-Bench commit AIPerf 0.15's own loader pins.
 SPEED_BENCH_REVISION = "fa4e669bee2a4393c56aa8ed05a7c667897f9590"
-SPEED_BENCH_DIR = "mirror://evaluation/datasets/speed-bench"
+# One fixed home for the resolved split: ``mirror://`` does not copy between CoreWeave regions, and a 1.3 MB read
+# from another region costs nothing next to serving.
+SPEED_BENCH_DIR = "s3://marin-us-east-02a/marin/evaluation/datasets/speed-bench"
+SPEED_BENCH_SHA256 = "d0356ec9d3fa3e7d6ac33edb707c28ef66a6540ed7a6047e2ea2726943ae5f25"
 # The resolved qualitative split, named by the first 8 hex digits of its sha256, as ``prepare`` writes it.
-SPEED_BENCH_QUALITATIVE = f"{SPEED_BENCH_DIR}/qualitative-d0356ec9.jsonl"
+SPEED_BENCH_QUALITATIVE = f"{SPEED_BENCH_DIR}/qualitative-{SPEED_BENCH_SHA256[:8]}.jsonl"
 SPEED_BENCH_SAMPLES = 880
 SPEED_BENCH_TURNS = 1138
 # The fields of AIPerf's speed_bench_qualitative rows.
@@ -55,6 +59,10 @@ SPEED_BENCH_ROW_FIELDS = ("question_id", "category", "messages")
 BASELINE_ARM = "no-draft"
 DRAFT_ARM = "dspark"
 PER_REQUEST_SPEC_METRICS = "--per-request-spec-decode-metrics=summary"
+# AIPerf sizes its process pool from the host's CPU count, not the job's CPU request; each process loads the
+# tokenizer, so an uncapped pool on a large node exceeds the job's memory. Each worker drives many requests.
+AIPERF_WORKERS = 4
+AIPERF_RECORD_PROCESSORS = 2
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,7 @@ class ArmResult:
     """One arm's AIPerf artifacts and the server counters over its run."""
 
     artifacts: Path
+    output_tokens_per_second: float
     server: InferenceMetrics
 
 
@@ -127,11 +136,17 @@ def _profile(
         "speed_bench_qualitative",
         "--input-file",
         str(data),
-        # One session per sample sends every turn exactly once, each follow-up carrying the live reply.
+        # One session per sample sends every turn exactly once, each follow-up carrying the live reply. A turn cut
+        # off at --osl would otherwise end its conversation, so the two arms could send different turns.
         "--num-conversations",
         str(SPEED_BENCH_SAMPLES),
+        "--no-end-conversation-on-truncation",
         "--concurrency",
         str(sampling.concurrency),
+        "--workers-max",
+        str(AIPERF_WORKERS),
+        "--record-processors",
+        str(AIPERF_RECORD_PROCESSORS),
         "--osl",
         str(sampling.max_output_tokens),
         "--extra-inputs",
@@ -151,11 +166,13 @@ def _profile(
     )
 
 
-def _check_completed(out: Path) -> None:
+def _output_tokens_per_second(out: Path) -> float:
+    """Return AIPerf's output token throughput after checking that every turn completed."""
     summary = json.loads((out / "profile_export_aiperf.json").read_text())
     completed = summary["request_count"]["avg"]
     if completed != SPEED_BENCH_TURNS:
         raise RuntimeError(f"{out.name} completed {completed} requests, expected {SPEED_BENCH_TURNS}")
+    return summary["output_token_throughput"]["avg"]
 
 
 def _accept_lengths(out: Path) -> dict[str, float]:
@@ -200,9 +217,9 @@ def _run_arm(
             out,
         )
         server = window.finish()
-    _check_completed(out)
+    throughput = _output_tokens_per_second(out)
     (out / "server_metrics.json").write_text(server.model_dump_json(indent=2) + "\n")
-    return ArmResult(artifacts=out, server=server)
+    return ArmResult(artifacts=out, output_tokens_per_second=throughput, server=server)
 
 
 @click.group()
@@ -256,7 +273,7 @@ def prepare() -> None:
 @click.option("--output", required=True, help="Object-store directory for the results; must not exist.")
 @click.option("--priority", default="batch", show_default=True, help="Iris priority band for the servers.")
 @click.option("--concurrency", type=click.IntRange(min=1), default=32, show_default=True)
-@click.option("--max-output-tokens", type=click.IntRange(min=1), default=4096, show_default=True)
+@click.option("--max-output-tokens", type=click.IntRange(min=1), default=16384, show_default=True)
 @click.option("--temperature", type=float, default=1.0, show_default=True)
 def run(
     model_name: str,
@@ -297,12 +314,15 @@ def run(
         scratch = Path(directory)
         data = scratch / "qualitative.jsonl"
         StoragePath(SPEED_BENCH_QUALITATIVE).download_to(str(data))
+        if hashlib.sha256(data.read_bytes()).hexdigest() != SPEED_BENCH_SHA256:
+            raise RuntimeError(f"{SPEED_BENCH_QUALITATIVE} does not match sha256 {SPEED_BENCH_SHA256}")
         arms = scratch / "arms"
         results = {
             BASELINE_ARM: _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms),
             DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms),
         }
-        throughput = {arm: result.server.generation_tokens_per_second for arm, result in results.items()}
+        throughput = {arm: result.output_tokens_per_second for arm, result in results.items()}
+        server_throughput = {arm: result.server.generation_tokens_per_second for arm, result in results.items()}
         spec = results[DRAFT_ARM].server.speculative_decoding
         assert spec is not None
         summary = {
@@ -313,8 +333,10 @@ def run(
             "sampling": asdict(sampling),
             "aiperf": AIPERF_REQUIREMENT,
             "inference_build": inference_build_spec(drafted.serve, Platform.GPU),
-            "generation_tokens_per_second": throughput,
+            "output_tokens_per_second": throughput,
             "speedup": throughput[DRAFT_ARM] / throughput[BASELINE_ARM],
+            "server_generation_tokens_per_second": server_throughput,
+            "server_speedup": server_throughput[DRAFT_ARM] / server_throughput[BASELINE_ARM],
             "server_mean_acceptance_length": spec.mean_acceptance_length,
             "accept_length": _accept_lengths(results[DRAFT_ARM].artifacts),
         }

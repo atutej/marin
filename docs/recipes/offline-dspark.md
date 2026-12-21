@@ -251,8 +251,9 @@ twice, as its entry describes it and then with the draft, and sends every turn
 to each server once through [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf).
 Follow-up turns carry the server's live reply. Acceptance length per category
 comes from vLLM's per-request speculative-decoding metrics. The speedup is the
-ratio of the two servers' generation throughput from vLLM's token counters at
-the same client concurrency, so report it with the concurrency.
+ratio of the two arms' output token throughput as AIPerf measures it at the
+same client concurrency, so report it with the concurrency. `summary.json` also
+records the same ratio from vLLM's token counters as a cross-check.
 
 The job itself needs only a CPU; it starts each server as a child job on the
 slice the catalog entry asks for.
@@ -260,7 +261,7 @@ slice the catalog entry asks for.
 ```bash
 uv run iris --cluster=marin job run --no-wait \
   --job-name speed-bench-dspark --target-cluster cw-us-east-02a --region us-east-02a --priority batch \
-  --enable-extra-resources --cpu 4 --memory 8GB --disk 20GB --timeout 14400 \
+  --enable-extra-resources --cpu 4 --memory 16GB --disk 20GB --timeout 43200 \
   --sync-package marin-core --extra cpu -e MARIN_PREFIX "$MARIN_PREFIX" \
   -- python -m experiments.benchmarks.speed_bench run \
   --model grug-67b-a2b-datakit-sft-262k-2026-10-05 \
@@ -269,8 +270,9 @@ uv run iris --cluster=marin job run --no-wait \
 ```
 
 `--model` is a catalog name. `DRAFT_IDENTITY` is the `source_identity` of the
-draft's SkyRL manifest. The defaults match the SPEED-Bench paper's qualitative
-setting: concurrency 32, temperature 1.0 and at most 4,096 new tokens per turn.
+draft's SkyRL manifest. Concurrency 32 and temperature 1.0 follow the SPEED-Bench
+paper's qualitative setting. Each turn may add up to 16,384 new tokens, so
+reasoning replies seldom reach the cap.
 The output directory holds each arm's AIPerf artifacts and server counters, and
 `summary.json`, which records both throughputs, the speedup and the acceptance
 lengths.
@@ -280,10 +282,11 @@ publishes placeholders for prompts whose sources forbid redistribution, and
 `prepare` fills them with the preparation script AIPerf vendors from NVIDIA.
 One source, `cais/hle`, is gated, so run it where `hf auth login` has an
 account with access to that dataset. It stores the file under its content
-hash and prints the path; a changed hash means `SPEED_BENCH_QUALITATIVE` in the
-module must change too. Keep the file and any per-prompt outputs in Marin
+hash and prints the path; a changed hash means `SPEED_BENCH_SHA256` in the
+module must change too. Jobs in any region read the file from that one
+location and check its hash. Keep the file and any per-prompt outputs in Marin
 storage.
 
 ```bash
-MARIN_PREFIX=s3://marin-us-east-02a/marin uv run python -m experiments.benchmarks.speed_bench prepare
+uv run python -m experiments.benchmarks.speed_bench prepare
 ```

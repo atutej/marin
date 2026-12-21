@@ -262,7 +262,7 @@ uv run iris --cluster=marin job run --no-wait \
   --job-name speed-bench-dspark --target-cluster cw-us-east-02a --region us-east-02a --priority batch \
   --enable-extra-resources --cpu 4 --memory 8GB --disk 20GB --timeout 14400 \
   --sync-package marin-core --extra cpu -e MARIN_PREFIX "$MARIN_PREFIX" \
-  -- python -m experiments.benchmarks.speed_bench \
+  -- python -m experiments.benchmarks.speed_bench run \
   --model grug-67b-a2b-datakit-sft-262k-2026-10-05 \
   --draft "$DRAFT_URI@$DRAFT_IDENTITY" --num-speculative-tokens 4 \
   --output "$MARIN_PREFIX/users/$USER/speed-bench/<run name>"
@@ -275,7 +275,15 @@ The output directory holds each arm's AIPerf artifacts and server counters, and
 `summary.json`, which records both throughputs, the speedup and the acceptance
 lengths.
 
-The prompts come from NVIDIA Model-Optimizer's `specdec_bench`
-`prepare_data.py`, which resolves the dataset's placeholder rows from their
-source datasets. One source, `cais/hle`, is gated, so the resolved file stays
-in Marin storage and is not republished.
+The job reads a resolved copy of the split from Marin storage. SPEED-Bench
+publishes placeholders for prompts whose sources forbid redistribution, and
+`prepare` fills them with the preparation script AIPerf vendors from NVIDIA.
+One source, `cais/hle`, is gated, so run it where `hf auth login` has an
+account with access to that dataset. It stores the file under its content
+hash and prints the path; a changed hash means `SPEED_BENCH_QUALITATIVE` in the
+module must change too. Keep the file and any per-prompt outputs in Marin
+storage.
+
+```bash
+MARIN_PREFIX=s3://marin-us-east-02a/marin uv run python -m experiments.benchmarks.speed_bench prepare
+```

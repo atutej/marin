@@ -9,9 +9,14 @@ servers' generation throughput, read from vLLM's token counters, at the same cli
 per category comes from vLLM's per-request speculative-decoding metrics through ``aiperf speed-bench-report``.
 Run it as an Iris CPU job, as ``docs/recipes/offline-dspark.md`` shows; it starts each server as a child job. The
 output directory receives each arm's AIPerf artifacts, its acceptance report, and ``summary.json``.
+
+``prepare`` rebuilds the prompt file with the SPEED-Bench preparation script AIPerf vendors from NVIDIA, which fills
+the dataset's placeholder rows from their pinned sources. One source, ``cais/hle``, is gated, so it needs a Hugging
+Face login with access to that dataset, and the file stays in Marin storage.
 """
 
 import csv
+import hashlib
 import json
 import logging
 import subprocess
@@ -38,11 +43,15 @@ from experiments.evaluation.models import models
 logger = logging.getLogger(__name__)
 
 AIPERF_REQUIREMENT = "aiperf==0.15.0"
-# The qualitative split resolved by NVIDIA Model-Optimizer's specdec_bench prepare_data.py: 880 samples and 1,138
-# user turns over 11 categories. Rows from gated sources (cais/hle) make it internal-only.
-SPEED_BENCH_QUALITATIVE = "mirror://evaluation/datasets/speed-bench/qualitative-d0356ec9.jsonl"
+# The nvidia/SPEED-Bench commit AIPerf 0.15's own loader pins.
+SPEED_BENCH_REVISION = "fa4e669bee2a4393c56aa8ed05a7c667897f9590"
+SPEED_BENCH_DIR = "mirror://evaluation/datasets/speed-bench"
+# The resolved qualitative split, named by the first 8 hex digits of its sha256, as ``prepare`` writes it.
+SPEED_BENCH_QUALITATIVE = f"{SPEED_BENCH_DIR}/qualitative-d0356ec9.jsonl"
 SPEED_BENCH_SAMPLES = 880
 SPEED_BENCH_TURNS = 1138
+# The fields of AIPerf's speed_bench_qualitative rows.
+SPEED_BENCH_ROW_FIELDS = ("question_id", "category", "messages")
 BASELINE_ARM = "no-draft"
 DRAFT_ARM = "dspark"
 PER_REQUEST_SPEC_METRICS = "--per-request-spec-decode-metrics=summary"
@@ -80,6 +89,18 @@ def with_draft(model: ModelConfig, draft: SpeculativeServingConfig) -> ModelConf
         vllm_extra_args=(*model.serve.vllm_extra_args, PER_REQUEST_SPEC_METRICS),
     )
     return replace(model, serve=serve)
+
+
+def qualitative_jsonl(rows: list[dict]) -> str:
+    """Return the resolved rows as AIPerf speed_bench_qualitative JSONL after checking the split is complete."""
+    turns = sum(len(row["messages"]) for row in rows)
+    if len(rows) != SPEED_BENCH_SAMPLES or turns != SPEED_BENCH_TURNS:
+        raise ValueError(
+            f"resolved {len(rows)} samples and {turns} turns, expected {SPEED_BENCH_SAMPLES} and {SPEED_BENCH_TURNS}"
+        )
+    return "".join(
+        json.dumps({field: row[field] for field in SPEED_BENCH_ROW_FIELDS}, ensure_ascii=False) + "\n" for row in rows
+    )
 
 
 def _aiperf(*args: str) -> None:
@@ -184,7 +205,51 @@ def _run_arm(
     return ArmResult(artifacts=out, server=server)
 
 
-@click.command()
+@click.group()
+def cli() -> None:
+    """Measure DSpark drafts on SPEED-Bench."""
+
+
+@cli.command()
+def prepare() -> None:
+    """Resolve the qualitative split and store it under its content hash."""
+
+    logging.basicConfig(level=logging.INFO)
+    configure_coreweave_s3()
+    with TemporaryDirectory(prefix="speed-bench-prepare-") as directory:
+        subprocess.run(
+            [
+                "uv",
+                "run",
+                "--no-project",
+                "--python",
+                "3.12",
+                "--with",
+                AIPERF_REQUIREMENT,
+                "python",
+                "-m",
+                "aiperf.dataset.loader.vendor.speed_bench_prepare",
+                "--config",
+                "qualitative",
+                "--dataset-revision",
+                SPEED_BENCH_REVISION,
+                "--format",
+                "raw",
+                "--output-dir",
+                directory,
+            ],
+            check=True,
+        )
+        with (Path(directory) / "qualitative.jsonl").open() as lines:
+            text = qualitative_jsonl([json.loads(line) for line in lines])
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    destination = StoragePath(f"{SPEED_BENCH_DIR}/qualitative-{digest[:8]}.jsonl")
+    if not destination.exists():
+        destination.write_text(text)
+    click.echo(f"{destination} sha256:{digest}")
+
+
+@cli.command()
 @click.option("--model", "model_name", required=True, help="Evaluation-catalog model name.")
 @click.option("--draft", "draft_ref", required=True, help="DSpark draft as OBJECT_STORE_URI@SOURCE_IDENTITY.")
 @click.option("--num-speculative-tokens", type=click.IntRange(min=1), required=True)
@@ -193,7 +258,7 @@ def _run_arm(
 @click.option("--concurrency", type=click.IntRange(min=1), default=32, show_default=True)
 @click.option("--max-output-tokens", type=click.IntRange(min=1), default=4096, show_default=True)
 @click.option("--temperature", type=float, default=1.0, show_default=True)
-def main(
+def run(
     model_name: str,
     draft_ref: str,
     num_speculative_tokens: int,
@@ -259,4 +324,4 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    cli()

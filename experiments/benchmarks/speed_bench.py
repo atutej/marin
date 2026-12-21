@@ -235,22 +235,18 @@ def _run_arm(
     return ArmResult(artifacts=out, output_tokens_per_second=throughput, server=server)
 
 
-# The summary fields that must match for an earlier run's no-draft arm to stand in for this run's.
-BASELINE_SETTINGS = ("model", "accelerator", "sampling", "aiperf", "inference_build")
-
-
 def _json_value(value: dict) -> dict:
     return json.loads(json.dumps(value))
 
 
-def _reuse_baseline(source: str, settings: dict, scratch: Path) -> ArmResult:
-    """Copy the no-draft arm of an earlier run in ``source`` after checking it ran with the same settings."""
-    earlier = json.loads(StoragePath(f"{source}/summary.json").read_text())
-    mismatched = [key for key in BASELINE_SETTINGS if earlier[key] != settings[key]]
+def _reuse_baseline(source: StoragePath, settings: dict, scratch: Path) -> ArmResult:
+    """Copy the no-draft arm of an earlier run in ``source`` after checking every baseline setting matches."""
+    earlier = json.loads((source / "summary.json").read_text())
+    mismatched = [key for key, value in settings.items() if earlier[key] != value]
     if mismatched:
         raise click.BadParameter(f"{source} ran with different {', '.join(mismatched)}", param_hint="--baseline-from")
     scratch.mkdir(parents=True, exist_ok=True)
-    StoragePath(f"{source}/{BASELINE_ARM}").download_to(str(scratch), recursive=True)
+    (source / BASELINE_ARM).download_to(str(scratch), recursive=True)
     out = scratch / BASELINE_ARM
     server = InferenceMetrics.model_validate_json((out / "server_metrics.json").read_text())
     return ArmResult(artifacts=out, output_tokens_per_second=_output_tokens_per_second(out), server=server)
@@ -356,7 +352,8 @@ def run(
     accelerator = MARIN_EVAL_HARDWARE.select(drafted, Platform.GPU, None)
     band = priority_band_value(priority)
     sampling = Sampling(concurrency, max_output_tokens, temperature)
-    # Round-tripped through JSON so they compare equal to an earlier run's summary.json.
+    # Everything a reused no-draft arm must share with this run, round-tripped through JSON so it compares equal
+    # to an earlier run's summary.json.
     settings = _json_value(
         {
             "model": model_name,
@@ -374,7 +371,7 @@ def run(
         if baseline_from is None:
             baseline_result = _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms)
         else:
-            baseline_result = _reuse_baseline(baseline_from.rstrip("/"), settings, arms)
+            baseline_result = _reuse_baseline(StoragePath(baseline_from), settings, arms)
         results = {
             BASELINE_ARM: baseline_result,
             DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms),

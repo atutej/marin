@@ -244,8 +244,7 @@ Launch the promoted Marin wheel for Snowball with
 ## Measure the draft on SPEED-Bench
 
 `experiments.benchmarks.speed_bench` measures a draft on the qualitative split
-of [SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench): 880
-samples and 1,138 user turns over 11 categories. It serves a model from the
+of [SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench). It serves a model from the
 [evaluation catalog](../../experiments/evaluation/serve/models/README.md)
 twice, as its entry describes it and then with the draft, and sends every turn
 to each server once through [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf).

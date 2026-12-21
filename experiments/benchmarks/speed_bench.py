@@ -235,6 +235,27 @@ def _run_arm(
     return ArmResult(artifacts=out, output_tokens_per_second=throughput, server=server)
 
 
+# The summary fields that must match for an earlier run's no-draft arm to stand in for this run's.
+BASELINE_SETTINGS = ("model", "accelerator", "sampling", "aiperf", "inference_build")
+
+
+def _json_value(value: dict) -> dict:
+    return json.loads(json.dumps(value))
+
+
+def _reuse_baseline(source: str, settings: dict, scratch: Path) -> ArmResult:
+    """Copy the no-draft arm of an earlier run in ``source`` after checking it ran with the same settings."""
+    earlier = json.loads(StoragePath(f"{source}/summary.json").read_text())
+    mismatched = [key for key in BASELINE_SETTINGS if earlier[key] != settings[key]]
+    if mismatched:
+        raise click.BadParameter(f"{source} ran with different {', '.join(mismatched)}", param_hint="--baseline-from")
+    scratch.mkdir(parents=True, exist_ok=True)
+    StoragePath(f"{source}/{BASELINE_ARM}").download_to(str(scratch), recursive=True)
+    out = scratch / BASELINE_ARM
+    server = InferenceMetrics.model_validate_json((out / "server_metrics.json").read_text())
+    return ArmResult(artifacts=out, output_tokens_per_second=_output_tokens_per_second(out), server=server)
+
+
 @click.group()
 def cli() -> None:
     """Measure DSpark drafts on SPEED-Bench."""
@@ -281,13 +302,22 @@ def prepare() -> None:
 
 @cli.command()
 @click.option("--model", "model_name", required=True, help="Evaluation-catalog model name.")
-@click.option("--draft", "draft_ref", required=True, help="DSpark draft as OBJECT_STORE_URI@SOURCE_IDENTITY.")
+@click.option(
+    "--draft",
+    "draft_ref",
+    required=True,
+    help="DSpark draft as OBJECT_STORE_URI@SOURCE_IDENTITY or Hugging Face NAMESPACE/REPO@COMMIT.",
+)
 @click.option("--num-speculative-tokens", type=click.IntRange(min=1), required=True)
 @click.option("--output", required=True, help="Object-store directory for the results; must not exist.")
 @click.option("--priority", default="batch", show_default=True, help="Iris priority band for the servers.")
 @click.option("--concurrency", type=click.IntRange(min=1), default=32, show_default=True)
 @click.option("--max-output-tokens", type=click.IntRange(min=1), default=16384, show_default=True)
 @click.option("--temperature", type=float, default=1.0, show_default=True)
+@click.option(
+    "--baseline-from",
+    help="Output directory of an earlier run with the same model and settings; its no-draft arm is reused.",
+)
 def run(
     model_name: str,
     draft_ref: str,
@@ -297,6 +327,7 @@ def run(
     concurrency: int,
     max_output_tokens: int,
     temperature: float,
+    baseline_from: str | None,
 ) -> None:
     """Run SPEED-Bench against a catalog model with and without a DSpark draft."""
 
@@ -310,6 +341,9 @@ def run(
         raise click.BadParameter(f"{model_name!r} is not in the evaluation catalog", param_hint="--model")
     baseline = catalog[model_name]
     draft_uri, draft_identity = _split_ref(draft_ref, "--draft")
+    if "://" not in draft_uri:
+        # A Hub draft's commit is its identity; the model cache pins and caches the repo at that commit.
+        draft_uri = f"{draft_uri}@{draft_identity}"
     drafted = with_draft(
         baseline,
         SpeculativeServingConfig(
@@ -322,13 +356,27 @@ def run(
     accelerator = MARIN_EVAL_HARDWARE.select(drafted, Platform.GPU, None)
     band = priority_band_value(priority)
     sampling = Sampling(concurrency, max_output_tokens, temperature)
+    # Round-tripped through JSON so they compare equal to an earlier run's summary.json.
+    settings = _json_value(
+        {
+            "model": model_name,
+            "accelerator": accelerator.label,
+            "sampling": asdict(sampling),
+            "aiperf": AIPERF_REQUIREMENT,
+            "inference_build": inference_build_spec(drafted.serve, Platform.GPU),
+        }
+    )
 
     with TemporaryDirectory(prefix="speed-bench-") as directory:
         scratch = Path(directory)
         data = _download_prompts(scratch)
         arms = scratch / "arms"
+        if baseline_from is None:
+            baseline_result = _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms)
+        else:
+            baseline_result = _reuse_baseline(baseline_from.rstrip("/"), settings, arms)
         results = {
-            BASELINE_ARM: _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms),
+            BASELINE_ARM: baseline_result,
             DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms),
         }
         throughput = {arm: result.output_tokens_per_second for arm, result in results.items()}
@@ -336,13 +384,10 @@ def run(
         spec = results[DRAFT_ARM].server.speculative_decoding
         assert spec is not None
         summary = {
-            "model": model_name,
+            **settings,
             "draft": draft_ref,
             "num_speculative_tokens": num_speculative_tokens,
-            "accelerator": accelerator.label,
-            "sampling": asdict(sampling),
-            "aiperf": AIPERF_REQUIREMENT,
-            "inference_build": inference_build_spec(drafted.serve, Platform.GPU),
+            "baseline_from": baseline_from,
             "output_tokens_per_second": throughput,
             "speedup": throughput[DRAFT_ARM] / throughput[BASELINE_ARM],
             "server_generation_tokens_per_second": server_throughput,

@@ -240,3 +240,42 @@ Launch the promoted Marin wheel for Snowball with
   "rejection_sample_method": "standard"
 }
 ```
+
+## Measure the draft on SPEED-Bench
+
+`experiments.benchmarks.speed_bench` measures a draft on the qualitative split
+of [SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench): 880
+samples and 1,138 user turns over 11 categories. It serves a model from the
+[evaluation catalog](../../experiments/evaluation/serve/models/README.md)
+twice, as its entry describes it and then with the draft, and sends every turn
+to each server once through [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf).
+Follow-up turns carry the server's live reply. Acceptance length per category
+comes from vLLM's per-request speculative-decoding metrics. The speedup is the
+ratio of the two servers' generation throughput from vLLM's token counters at
+the same client concurrency, so report it with the concurrency.
+
+The job itself needs only a CPU; it starts each server as a child job on the
+slice the catalog entry asks for.
+
+```bash
+uv run iris --cluster=marin job run --no-wait \
+  --job-name speed-bench-dspark --target-cluster cw-us-east-02a --region us-east-02a --priority batch \
+  --enable-extra-resources --cpu 4 --memory 8GB --disk 20GB --timeout 14400 \
+  --sync-package marin-core --extra cpu -e MARIN_PREFIX "$MARIN_PREFIX" \
+  -- python -m experiments.benchmarks.speed_bench \
+  --model grug-67b-a2b-datakit-sft-262k-2026-10-05 \
+  --draft "$DRAFT_URI@$DRAFT_IDENTITY" --num-speculative-tokens 4 \
+  --output "$MARIN_PREFIX/users/$USER/speed-bench/<run name>"
+```
+
+`--model` is a catalog name. `DRAFT_IDENTITY` is the `source_identity` of the
+draft's SkyRL manifest. The defaults match the SPEED-Bench paper's qualitative
+setting: concurrency 32, temperature 1.0 and at most 4,096 new tokens per turn.
+The output directory holds each arm's AIPerf artifacts and server counters, and
+`summary.json`, which records both throughputs, the speedup and the acceptance
+lengths.
+
+The prompts come from NVIDIA Model-Optimizer's `specdec_bench`
+`prepare_data.py`, which resolves the dataset's placeholder rows from their
+source datasets. One source, `cais/hle`, is gated, so the resolved file stays
+in Marin storage and is not republished.

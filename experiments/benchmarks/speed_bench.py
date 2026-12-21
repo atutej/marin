@@ -1,0 +1,262 @@
+# Copyright The Marin Authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Measure DSpark speculative decoding on SPEED-Bench's qualitative split with NVIDIA AIPerf.
+
+Serves one evaluation-catalog model twice, first as its catalog entry describes it and then with the given DSpark
+draft, and sends every turn of all 880 SPEED-Bench samples to each server once. The speedup is the ratio of the two
+servers' generation throughput, read from vLLM's token counters, at the same client concurrency. Acceptance length
+per category comes from vLLM's per-request speculative-decoding metrics through ``aiperf speed-bench-report``.
+Run it as an Iris CPU job, as ``docs/recipes/offline-dspark.md`` shows; it starts each server as a child job. The
+output directory receives each arm's AIPerf artifacts, its acceptance report, and ``summary.json``.
+"""
+
+import csv
+import json
+import logging
+import subprocess
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import click
+from evalrecords.records import InferenceMetrics
+from iris.rpc.proto_display import priority_band_value
+from marin.evaluation.eval_env import EVAL_RUNTIME_ENV_KEYS, env_vars_from_keys
+from marin.evaluation.hardware import AcceleratorChoice, Platform
+from marin.evaluation.inference_metrics import InferenceMetricWindow
+from marin.evaluation.model_config import ModelConfig
+from marin.evaluation.serving_config import inference_build_spec, inference_config_for_model
+from marin.inference.config import ResolvedModelLocator, SpeculativeMethod, SpeculativeServingConfig
+from marin.inference.iris import remote_inference
+from rigging.filesystem.s3_compat import configure_coreweave_s3
+from rigging.filesystem.storage_path import StoragePath
+
+from experiments.evaluation.fleet import MARIN_EVAL_HARDWARE
+from experiments.evaluation.models import models
+
+logger = logging.getLogger(__name__)
+
+AIPERF_REQUIREMENT = "aiperf==0.15.0"
+# The qualitative split resolved by NVIDIA Model-Optimizer's specdec_bench prepare_data.py: 880 samples and 1,138
+# user turns over 11 categories. Rows from gated sources (cais/hle) make it internal-only.
+SPEED_BENCH_QUALITATIVE = "mirror://evaluation/datasets/speed-bench/qualitative-d0356ec9.jsonl"
+SPEED_BENCH_SAMPLES = 880
+SPEED_BENCH_TURNS = 1138
+BASELINE_ARM = "no-draft"
+DRAFT_ARM = "dspark"
+PER_REQUEST_SPEC_METRICS = "--per-request-spec-decode-metrics=summary"
+
+
+@dataclass(frozen=True)
+class Sampling:
+    """Client-side request settings shared by both arms."""
+
+    concurrency: int
+    max_output_tokens: int
+    temperature: float
+
+
+@dataclass(frozen=True)
+class ArmResult:
+    """One arm's AIPerf artifacts and the server counters over its run."""
+
+    artifacts: Path
+    server: InferenceMetrics
+
+
+def _split_ref(ref: str, what: str) -> tuple[str, str]:
+    name, sep, pin = ref.rpartition("@")
+    if not sep or not name or not pin:
+        raise click.BadParameter(f"{what} must be NAME@PIN, got {ref!r}")
+    return name, pin
+
+
+def with_draft(model: ModelConfig, draft: SpeculativeServingConfig) -> ModelConfig:
+    """Return the catalog model served with ``draft`` and per-request speculative metrics."""
+    serve = replace(
+        model.serve,
+        speculative=draft,
+        vllm_extra_args=(*model.serve.vllm_extra_args, PER_REQUEST_SPEC_METRICS),
+    )
+    return replace(model, serve=serve)
+
+
+def _aiperf(*args: str) -> None:
+    subprocess.run(["uv", "tool", "run", "--python", "3.12", "--from", AIPERF_REQUIREMENT, "aiperf", *args], check=True)
+
+
+def _profile(
+    server_url: str, served_model: str, tokenizer: tuple[str, str | None], data: Path, sampling: Sampling, out: Path
+) -> None:
+    name, revision = tokenizer
+    _aiperf(
+        "profile",
+        "--model",
+        served_model,
+        "--tokenizer",
+        name,
+        *(("--tokenizer-revision", revision) if revision else ()),
+        "--endpoint-type",
+        "chat",
+        "--streaming",
+        "--url",
+        server_url,
+        "--custom-dataset-type",
+        "speed_bench_qualitative",
+        "--input-file",
+        str(data),
+        # One session per sample sends every turn exactly once, each follow-up carrying the live reply.
+        "--num-conversations",
+        str(SPEED_BENCH_SAMPLES),
+        "--concurrency",
+        str(sampling.concurrency),
+        "--osl",
+        str(sampling.max_output_tokens),
+        "--extra-inputs",
+        f"temperature:{sampling.temperature}",
+        "top_p:1.0",
+        "top_k:-1",
+        # The scrape backs the acceptance report if the per-request payload is unreadable.
+        "--server-metrics",
+        f"{server_url}/metrics",
+        "--export-level",
+        "records",
+        "--no-gpu-telemetry",
+        "--ui-type",
+        "none",
+        "--output-artifact-dir",
+        str(out),
+    )
+
+
+def _check_completed(out: Path) -> None:
+    summary = json.loads((out / "profile_export_aiperf.json").read_text())
+    completed = summary["request_count"]["avg"]
+    if completed != SPEED_BENCH_TURNS:
+        raise RuntimeError(f"{out.name} completed {completed} requests, expected {SPEED_BENCH_TURNS}")
+
+
+def _accept_lengths(out: Path) -> dict[str, float]:
+    """Return acceptance length per category and ``Overall`` from AIPerf's SPEED-Bench report."""
+    report = out / "speed_bench_report.csv"
+    _aiperf("speed-bench-report", str(out), "--source", "auto", "--format", "csv", "--output", str(report))
+    with report.open(newline="") as rows:
+        (row,) = csv.DictReader(rows)
+    return {column: float(value) for column, value in row.items() if column != "Model"}
+
+
+def _run_arm(
+    name: str,
+    model: ModelConfig,
+    accelerator: AcceleratorChoice,
+    priority: int,
+    data: Path,
+    sampling: Sampling,
+    scratch: Path,
+) -> ArmResult:
+    out = scratch / name
+    config = inference_config_for_model(
+        model,
+        accelerator,
+        env_vars=env_vars_from_keys(EVAL_RUNTIME_ENV_KEYS),
+        priority=priority,
+        api_model=name,
+    )
+    # A direct server exposes vLLM's own endpoint, so AIPerf sees its streamed fields and /metrics unchanged.
+    config = replace(config, broker=None)
+    logger.info("Serving %s on %s for the %s arm", model.name, accelerator.label, name)
+    with remote_inference(config) as session:
+        session.wait_until_ready()
+        endpoint = session.model.endpoint
+        window = InferenceMetricWindow.start(session, speculative=model.serve.speculative is not None)
+        _profile(
+            endpoint.base_url.removesuffix("/v1"),
+            endpoint.model,
+            (model.tokenizer or model.location, model.effective_tokenizer_revision),
+            data,
+            sampling,
+            out,
+        )
+        server = window.finish()
+    _check_completed(out)
+    (out / "server_metrics.json").write_text(server.model_dump_json(indent=2) + "\n")
+    return ArmResult(artifacts=out, server=server)
+
+
+@click.command()
+@click.option("--model", "model_name", required=True, help="Evaluation-catalog model name.")
+@click.option("--draft", "draft_ref", required=True, help="DSpark draft as OBJECT_STORE_URI@SOURCE_IDENTITY.")
+@click.option("--num-speculative-tokens", type=click.IntRange(min=1), required=True)
+@click.option("--output", required=True, help="Object-store directory for the results; must not exist.")
+@click.option("--priority", default="batch", show_default=True, help="Iris priority band for the servers.")
+@click.option("--concurrency", type=click.IntRange(min=1), default=32, show_default=True)
+@click.option("--max-output-tokens", type=click.IntRange(min=1), default=4096, show_default=True)
+@click.option("--temperature", type=float, default=1.0, show_default=True)
+def main(
+    model_name: str,
+    draft_ref: str,
+    num_speculative_tokens: int,
+    output: str,
+    priority: str,
+    concurrency: int,
+    max_output_tokens: int,
+    temperature: float,
+) -> None:
+    """Run SPEED-Bench against a catalog model with and without a DSpark draft."""
+
+    logging.basicConfig(level=logging.INFO)
+    configure_coreweave_s3()
+    destination = StoragePath(output)
+    if destination.exists():
+        raise click.UsageError(f"{output} exists; results are never overwritten")
+    catalog = models()
+    if model_name not in catalog:
+        raise click.BadParameter(f"{model_name!r} is not in the evaluation catalog", param_hint="--model")
+    baseline = catalog[model_name]
+    draft_uri, draft_identity = _split_ref(draft_ref, "--draft")
+    drafted = with_draft(
+        baseline,
+        SpeculativeServingConfig(
+            method=SpeculativeMethod.DSPARK,
+            model=ResolvedModelLocator(uri=draft_uri, identity=draft_identity),
+            num_speculative_tokens=num_speculative_tokens,
+        ),
+    )
+    # Speculative serving needs GPUs; both arms take the same slice so their throughputs compare.
+    accelerator = MARIN_EVAL_HARDWARE.select(drafted, Platform.GPU, None)
+    band = priority_band_value(priority)
+    sampling = Sampling(concurrency, max_output_tokens, temperature)
+
+    with TemporaryDirectory(prefix="speed-bench-") as directory:
+        scratch = Path(directory)
+        data = scratch / "qualitative.jsonl"
+        StoragePath(SPEED_BENCH_QUALITATIVE).download_to(str(data))
+        arms = scratch / "arms"
+        results = {
+            BASELINE_ARM: _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms),
+            DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms),
+        }
+        throughput = {arm: result.server.generation_tokens_per_second for arm, result in results.items()}
+        spec = results[DRAFT_ARM].server.speculative_decoding
+        assert spec is not None
+        summary = {
+            "model": model_name,
+            "draft": draft_ref,
+            "num_speculative_tokens": num_speculative_tokens,
+            "accelerator": accelerator.label,
+            "sampling": asdict(sampling),
+            "aiperf": AIPERF_REQUIREMENT,
+            "inference_build": inference_build_spec(drafted.serve, Platform.GPU),
+            "generation_tokens_per_second": throughput,
+            "speedup": throughput[DRAFT_ARM] / throughput[BASELINE_ARM],
+            "server_mean_acceptance_length": spec.mean_acceptance_length,
+            "accept_length": _accept_lengths(results[DRAFT_ARM].artifacts),
+        }
+        (arms / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        destination.upload_from(str(arms), recursive=True)
+    click.echo(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

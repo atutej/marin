@@ -50,8 +50,6 @@ SPEED_BENCH_REVISION = "fa4e669bee2a4393c56aa8ed05a7c667897f9590"
 # from another region costs nothing next to serving.
 SPEED_BENCH_DIR = "s3://marin-us-east-02a/marin/evaluation/datasets/speed-bench"
 SPEED_BENCH_SHA256 = "d0356ec9d3fa3e7d6ac33edb707c28ef66a6540ed7a6047e2ea2726943ae5f25"
-# The resolved qualitative split, named by the first 8 hex digits of its sha256, as ``prepare`` writes it.
-SPEED_BENCH_QUALITATIVE = f"{SPEED_BENCH_DIR}/qualitative-{SPEED_BENCH_SHA256[:8]}.jsonl"
 SPEED_BENCH_SAMPLES = 880
 SPEED_BENCH_TURNS = 1138
 # The fields of AIPerf's speed_bench_qualitative rows.
@@ -81,6 +79,21 @@ class ArmResult:
     artifacts: Path
     output_tokens_per_second: float
     server: InferenceMetrics
+
+
+def qualitative_path(sha256: str) -> str:
+    """Return where the resolved qualitative split with this content hash is stored."""
+    return f"{SPEED_BENCH_DIR}/qualitative-{sha256[:8]}.jsonl"
+
+
+def _download_prompts(scratch: Path) -> Path:
+    """Download the pinned prompt file into ``scratch`` and check its hash."""
+    source = qualitative_path(SPEED_BENCH_SHA256)
+    data = scratch / "qualitative.jsonl"
+    StoragePath(source).download_to(str(data))
+    if hashlib.sha256(data.read_bytes()).hexdigest() != SPEED_BENCH_SHA256:
+        raise RuntimeError(f"{source} does not match sha256 {SPEED_BENCH_SHA256}")
+    return data
 
 
 def _split_ref(ref: str, what: str) -> tuple[str, str]:
@@ -260,7 +273,7 @@ def prepare() -> None:
         with (Path(directory) / "qualitative.jsonl").open() as lines:
             text = qualitative_jsonl([json.loads(line) for line in lines])
     digest = hashlib.sha256(text.encode()).hexdigest()
-    destination = StoragePath(f"{SPEED_BENCH_DIR}/qualitative-{digest[:8]}.jsonl")
+    destination = StoragePath(qualitative_path(digest))
     if not destination.exists():
         destination.write_text(text)
     click.echo(f"{destination} sha256:{digest}")
@@ -312,10 +325,7 @@ def run(
 
     with TemporaryDirectory(prefix="speed-bench-") as directory:
         scratch = Path(directory)
-        data = scratch / "qualitative.jsonl"
-        StoragePath(SPEED_BENCH_QUALITATIVE).download_to(str(data))
-        if hashlib.sha256(data.read_bytes()).hexdigest() != SPEED_BENCH_SHA256:
-            raise RuntimeError(f"{SPEED_BENCH_QUALITATIVE} does not match sha256 {SPEED_BENCH_SHA256}")
+        data = _download_prompts(scratch)
         arms = scratch / "arms"
         results = {
             BASELINE_ARM: _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms),

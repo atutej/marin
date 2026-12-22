@@ -434,6 +434,8 @@ def _vllm_summary(model: ModelConfig) -> str:
     serve = model.serve
     if serve.backend is not ServeBackend.VLLM:
         return f"`{serve.backend.value}`"
+    if serve.vllm_release is not None:
+        return f"Marin vLLM fork `{serve.vllm_release}`"
     if serve.vllm_source is None:
         return "Marin vLLM fork (default)"
     parts = [f"`{serve.vllm_source.value}`"]

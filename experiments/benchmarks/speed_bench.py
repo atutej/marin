@@ -59,6 +59,8 @@ BASELINE_ARM = "no-draft"
 DRAFT_ARM = "dspark"
 # Written with the no-draft arm; --baseline-from checks a later run against it.
 SETTINGS_FILE = "settings.json"
+SERVER_METRICS_FILE = "server_metrics.json"
+REPORT_FILE = "speed_bench_report.csv"
 PER_REQUEST_SPEC_METRICS = "--per-request-spec-decode-metrics=summary"
 # AIPerf sizes its process pool from the host's CPU count, not the job's CPU request; each process loads the
 # tokenizer, so an uncapped pool on a large node exceeds the job's memory. Each worker drives many requests.
@@ -193,7 +195,7 @@ def _output_tokens_per_second(out: Path) -> float:
 
 def _accept_lengths(out: Path) -> dict[str, float]:
     """Return acceptance length per category and ``Overall`` from AIPerf's SPEED-Bench report."""
-    report = out / "speed_bench_report.csv"
+    report = out / REPORT_FILE
     _aiperf("speed-bench-report", str(out), "--source", "auto", "--format", "csv", "--output", str(report))
     with report.open(newline="") as rows:
         (row,) = csv.DictReader(rows)
@@ -235,7 +237,7 @@ def _run_arm(
             out,
         )
         server = window.finish()
-    (out / "server_metrics.json").write_text(server.model_dump_json(indent=2) + "\n")
+    (out / SERVER_METRICS_FILE).write_text(server.model_dump_json(indent=2) + "\n")
     (destination / name).upload_from(str(out), recursive=True)
     throughput = _output_tokens_per_second(out)
     return ArmResult(artifacts=out, output_tokens_per_second=throughput, server=server)
@@ -254,7 +256,7 @@ def _reuse_baseline(source: StoragePath, settings: dict, scratch: Path) -> ArmRe
     scratch.mkdir(parents=True, exist_ok=True)
     (source / BASELINE_ARM).download_to(str(scratch), recursive=True)
     out = scratch / BASELINE_ARM
-    server = InferenceMetrics.model_validate_json((out / "server_metrics.json").read_text())
+    server = InferenceMetrics.model_validate_json((out / SERVER_METRICS_FILE).read_text())
     return ArmResult(artifacts=out, output_tokens_per_second=_output_tokens_per_second(out), server=server)
 
 
@@ -401,9 +403,7 @@ def run(
             "server_mean_acceptance_length": spec.mean_acceptance_length,
             "accept_length": _accept_lengths(results[DRAFT_ARM].artifacts),
         }
-        (destination / DRAFT_ARM / "speed_bench_report.csv").write_text(
-            (results[DRAFT_ARM].artifacts / "speed_bench_report.csv").read_text()
-        )
+        (destination / DRAFT_ARM / REPORT_FILE).write_text((results[DRAFT_ARM].artifacts / REPORT_FILE).read_text())
         (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     click.echo(json.dumps(summary, indent=2))
 

@@ -10,14 +10,20 @@ from types import MappingProxyType
 from marin.execution.lazy import ArtifactStep
 
 from experiments.post_training.drafting import mochi
-from experiments.post_training.drafting.dspark_recipe import MOCHI_STEP_400407, OfflineDSpark
+from experiments.post_training.drafting.dspark_recipe import MOCHI_STEP_400407, HiddenStateSource, OfflineDSpark
 from experiments.post_training.drafting.mochi_mix import scaled_mix, smoke_mix
 
 # A preset builds a complete recipe for an output prefix and returns the mix it trains on.
 Preset = Callable[[str], tuple[OfflineDSpark, ArtifactStep]]
 
 # The Mochi teacher's deployment, shared by every Mochi preset.
-_on_mochi = partial(OfflineDSpark, teacher=MOCHI_STEP_400407, teacher_replicas=8, trainer_ranks=1)
+_on_mochi = partial(
+    OfflineDSpark,
+    teacher=MOCHI_STEP_400407,
+    hidden_states=HiddenStateSource.CACHED_ACTIVATIONS,
+    teacher_replicas=8,
+    trainer_ranks=1,
+)
 
 
 def _mochi_agentic(prefix: str) -> tuple[OfflineDSpark, ArtifactStep]:

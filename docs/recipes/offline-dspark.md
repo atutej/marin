@@ -49,6 +49,7 @@ Marin input directory ends in its fixed version.
     "source": "s3://<regional-bucket>/<snowball-sft>/<version>",
     "relative_path": "hf/step-<N>"
   },
+  "hidden_states": "live_teacher",
   "data": "s3://<regional-bucket>/<chat-mix>/<version>",
   "max_steps": 100,
   "teacher_replicas": 2,
@@ -58,6 +59,11 @@ Marin input directory ends in its fixed version.
 }
 ```
 
+`hidden_states` says where training reads the teacher's hidden states. With
+`live_teacher`, a vLLM teacher on the training worker extracts them as training
+runs; this is the only source for Snowball. With `cached_activations`, the
+prefill stage stores them in object storage first; this is the only source for
+Mochi, whose teacher needs a multi-GPU gang.
 `draft_layers` and `draft_intermediate_size` set the draft's shape and are required;
 a `null` width uses 1.5 times the teacher's hidden size. The recipe also accepts
 `markov_rank` (default 256), `max_sequence_length` (default 32,768 tokens),
@@ -92,6 +98,7 @@ place of `data`. Both teachers can use the same stores when they share the store
     "family": "snowball",
     "source": "hf://<org>/<model>@<full commit>"
   },
+  "hidden_states": "live_teacher",
   "stores": {
     "manifest": "<path or object storage URI of the store manifest>",
     "train_tokens": 10000000000,

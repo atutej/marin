@@ -30,7 +30,7 @@ from rigging.filesystem.storage_path import StoragePath
 from experiments.models import ModelConfig, download_model
 from experiments.post_training.drafting import mochi
 from experiments.post_training.drafting.dspark_presets import PRESETS
-from experiments.post_training.drafting.dspark_recipe import CompletedSFT, OfflineDSpark, TeacherFamily
+from experiments.post_training.drafting.dspark_recipe import CompletedSFT, HiddenStateSource, OfflineDSpark
 
 _RECIPE_VERSION = "2026.11.24"
 _MOCHI_CHECKPOINT_VERSION = "2026.11.25"
@@ -102,7 +102,7 @@ def artifacts(
     fingerprint = prepared.fingerprint()
     prepared = replace(prepared, name=f"{prepared.name}/{fingerprint}", expected_fingerprint=fingerprint)
 
-    if config.teacher.family is TeacherFamily.MOCHI:
+    if config.hidden_states is HiddenStateSource.CACHED_ACTIVATIONS:
         draft = mochi.checkpoint_step(
             teacher,
             config.teacher.relative_path,
@@ -165,7 +165,7 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
         train, validation = inspect_mix(StoragePath(recipe.data))
         data_report = {"train_shards": len(train), "validation_shards": len(validation)}
     resources = {"gpus": settings.trainer_ranks}
-    if recipe.teacher.family is TeacherFamily.SNOWBALL:
+    if recipe.hidden_states is HiddenStateSource.LIVE_TEACHER:
         resources["gpus"] += settings.teacher_replicas
     else:
         resources["prefill_gpus"] = settings.teacher_replicas
@@ -190,8 +190,8 @@ def _validate_training_locations(recipe: OfflineDSpark, prefix: str) -> None:
 
 
 def _prefill(recipe: OfflineDSpark, teacher: ArtifactStep, prepared: ArtifactStep, prefix: str) -> None:
-    if recipe.teacher.family is not TeacherFamily.MOCHI:
-        raise click.UsageError("The prefill stage is available only for Mochi")
+    if recipe.hidden_states is not HiddenStateSource.CACHED_ACTIVATIONS:
+        raise click.UsageError("The prefill stage needs a recipe that reads cached activations")
     cache = mochi.prefill_mochi(
         teacher=str(StoragePath(teacher.path(prefix)) / recipe.teacher.relative_path),
         teacher_identity=artifact_identity(teacher),

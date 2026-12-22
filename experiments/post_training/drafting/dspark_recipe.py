@@ -79,6 +79,7 @@ class OfflineDSpark:
     seed: int = DEFAULT_DRAFT_SEED
     mochi_sample: mochi.Sample = mochi.Sample.ALL
     markov_rank: int = 256
+    checkpoint_every_steps: int = 1000
 
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):
@@ -95,6 +96,7 @@ class OfflineDSpark:
             draft_layers=self.draft_layers,
             draft_intermediate_size=self.draft_intermediate_size,
             markov_rank=self.markov_rank,
+            checkpoint_every_steps=self.checkpoint_every_steps,
             feature_taps=taps,
             max_anchors=self.max_anchors,
             max_steps=self.max_steps,

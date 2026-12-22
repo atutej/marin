@@ -84,13 +84,15 @@ class OfflineDSpark:
     mochi_sample: mochi.Sample = mochi.Sample.ALL
     markov_rank: int = 256
     checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
+    # Teacher layers whose hidden states feed the draft; None uses the family's default taps.
+    feature_taps: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):
             raise ValueError("Set exactly one of data and stores")
 
     def training_recipe(self) -> DraftRecipe:
-        shape, taps = _TARGETS[self.teacher.family]
+        shape, default_taps = _TARGETS[self.teacher.family]
         return DraftRecipe(
             data=DraftDataConfig(
                 shape=shape,
@@ -101,7 +103,7 @@ class OfflineDSpark:
             draft_intermediate_size=self.draft_intermediate_size,
             markov_rank=self.markov_rank,
             checkpoint_every_steps=self.checkpoint_every_steps,
-            feature_taps=taps,
+            feature_taps=self.feature_taps or default_taps,
             max_anchors=self.max_anchors,
             max_steps=self.max_steps,
             trainer_ranks=self.trainer_ranks,

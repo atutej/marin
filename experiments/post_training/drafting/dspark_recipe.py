@@ -9,7 +9,11 @@ from types import MappingProxyType
 
 from levanter.models.snowball import SnowballConfig
 from marin.training.drafting.dspark_data import DraftDataConfig, GrugShape, TokenizedStores
-from marin.training.drafting.dspark_distillation import DEFAULT_DRAFT_SEED, DraftRecipe
+from marin.training.drafting.dspark_distillation import (
+    DEFAULT_CHECKPOINT_EVERY_STEPS,
+    DEFAULT_DRAFT_SEED,
+    DraftRecipe,
+)
 
 from experiments.grug.moe_hero_ep.heuristic import HERO_MODEL
 from experiments.post_training.drafting import mochi
@@ -79,7 +83,7 @@ class OfflineDSpark:
     seed: int = DEFAULT_DRAFT_SEED
     mochi_sample: mochi.Sample = mochi.Sample.ALL
     markov_rank: int = 256
-    checkpoint_every_steps: int = 1000
+    checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
 
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):

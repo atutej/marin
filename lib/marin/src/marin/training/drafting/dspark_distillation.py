@@ -57,6 +57,7 @@ RESUME_DIR = "resume"
 CHECKPOINT_LAYOUT = "step"
 KEPT_LOCAL_CHECKPOINTS = 3
 DEFAULT_DRAFT_SEED = 42
+DEFAULT_CHECKPOINT_EVERY_STEPS = 1000
 _EPOCHS = 1
 _MARKOV_HEAD = "vanilla"
 _LOSS_IMPLEMENTATION = "eager"
@@ -135,7 +136,7 @@ class DraftRecipe:
     block_size: int = 8
     markov_rank: int = 256
     learning_rate: float = 3e-4
-    checkpoint_every_steps: int = 1000
+    checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
     seed: int = DEFAULT_DRAFT_SEED
 
     def __post_init__(self) -> None:

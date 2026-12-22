@@ -10,6 +10,7 @@ mirrored checkpoint into the save path before training starts and uploads each n
 
 import logging
 import threading
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from pathlib import Path
 from types import TracebackType
@@ -33,24 +34,22 @@ def _checkpoint_step(name: str) -> int | None:
     return int(suffix) if suffix.isdecimal() else None
 
 
-def _local_checkpoints(root: Path) -> dict[int, Path]:
+def _complete_checkpoints[D: (Path, StoragePath)](directories: Iterable[D]) -> dict[int, D]:
+    """Map the global step of each complete checkpoint directory to that directory."""
     found = {}
-    for directory in root.iterdir() if root.exists() else ():
+    for directory in directories:
         step = _checkpoint_step(directory.name)
         if step is not None and (directory / TRAINING_STATE_FILE).exists():
             found[step] = directory
     return found
+
+
+def _local_checkpoints(root: Path) -> dict[int, Path]:
+    return _complete_checkpoints(root.iterdir() if root.exists() else ())
 
 
 def _remote_checkpoints(store: StoragePath) -> dict[int, StoragePath]:
-    if not store.exists():
-        return {}
-    found = {}
-    for directory in store.ls():
-        step = _checkpoint_step(directory.name)
-        if step is not None and (directory / TRAINING_STATE_FILE).exists():
-            found[step] = directory
-    return found
+    return _complete_checkpoints(store.ls() if store.exists() else ())
 
 
 def restore_latest_checkpoint(store: StoragePath, root: Path) -> int | None:

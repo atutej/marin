@@ -4,7 +4,6 @@
 from pathlib import Path
 
 from marin.training.drafting.checkpoint_sync import (
-    KEPT_CHECKPOINTS,
     TRAINING_STATE_FILE,
     CheckpointSync,
     restore_latest_checkpoint,
@@ -56,5 +55,5 @@ def test_a_replacement_worker_resumes_from_what_the_preempted_one_mirrored(tmp_p
         assert sorted(path.name for path in second.iterdir()) == ["checkpoint-3000"]
         resumed.sync()
 
+    # The mirror keeps only the newest two checkpoints.
     assert sorted(path.name for path in (tmp_path / "mirror").iterdir()) == ["checkpoint-2000", "checkpoint-3000"]
-    assert KEPT_CHECKPOINTS == 2

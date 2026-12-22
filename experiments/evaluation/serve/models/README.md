@@ -51,6 +51,7 @@ serve:                          # ServeConfig -> model-server behavior
   vllm_use_flashinfer_sampler: null # VLLM_USE_FLASHINFER_SAMPLER; false uses the built-in sampler
   vllm_use_nccl_symm_mem: null  # VLLM_USE_NCCL_SYMM_MEM; all-reduce, all-gather and reduce-scatter
   vllm_source: null             # GPU default is marin_fork; upstream requires vllm_version
+  vllm_release: null            # another promoted Marin fork release, by tag; GPU marin_fork only
   vllm_version: null            # exact upstream version, e.g. "0.29.0"
   vllm_nightly: null            # {commit, torch_backend, cuda_toolchain_version} for an unreleased vllm_version
   vllm_plugin_requirements: []  # pinned packages installed with GPU vLLM in its isolated environment
@@ -89,6 +90,11 @@ unregistered.
 The configuration digest hashes the parser path and name, leaving the file contents outside the
 digest. Give behavior changes a new file path and registered parser name so evaluations record a
 new configuration digest.
+
+A GPU model that needs a promoted Marin fork build other than the global pin sets `vllm_release` to
+that build's release tag. The tag must be registered in `marin.inference.vllm_gpu_releases` with the
+wheel digests from its release manifest. Move the entry back to the global pin once the pin includes
+the fix.
 
 A GPU model that needs upstream support not yet in a vLLM release can pin a nightly build. Set
 `vllm_source: upstream`, `vllm_nightly.commit` to the full upstream `main` commit,

@@ -539,7 +539,14 @@ def test_staged_model_leaves_local_weights_unchanged(tmp_path):
         assert Path(staged.weights).samefile(tmp_path)
 
 
-def test_speculative_model_uses_resolved_uri_in_vllm_launch(monkeypatch):
+@pytest.mark.parametrize(
+    ("method", "sampling"),
+    [
+        (SpeculativeMethod.EAGLE3, {}),
+        (SpeculativeMethod.DSPARK, {"draft_sample_method": "probabilistic", "rejection_sample_method": "standard"}),
+    ],
+)
+def test_speculative_model_uses_resolved_uri_in_vllm_launch(monkeypatch, method, sampling):
     observed: dict[str, object] = {}
 
     @contextmanager
@@ -565,10 +572,10 @@ def test_speculative_model_uses_resolved_uri_in_vllm_launch(monkeypatch):
     )
     engine = VllmEngineConfig(
         speculative=SpeculativeServingConfig(
-            method=SpeculativeMethod.EAGLE3,
+            method=method,
             model=ResolvedModelLocator(
-                uri="s3://models/eagle-draft",
-                identity="models/eagle@2026.09.23:abc123",
+                uri="s3://models/draft",
+                identity="models/draft@2026.09.23:abc123",
             ),
             num_speculative_tokens=3,
         )
@@ -581,9 +588,10 @@ def test_speculative_model_uses_resolved_uri_in_vllm_launch(monkeypatch):
 
     extra_args = observed["extra_args"]
     assert json.loads(extra_args[extra_args.index("--speculative-config") + 1]) == {
-        "method": "eagle3",
-        "model": "/cache/eagle-draft",
+        "method": method.value,
+        "model": "/cache/draft",
         "num_speculative_tokens": 3,
+        **sampling,
     }
 
 

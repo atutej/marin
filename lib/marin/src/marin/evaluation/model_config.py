@@ -25,6 +25,7 @@ from marin.inference.config import (
     uses_native_vllm_group,
     validate_serving_geometry_args,
 )
+from marin.inference.vllm_gpu_releases import vllm_gpu_release
 
 
 class ServeBackend(StrEnum):
@@ -115,6 +116,7 @@ class ServeConfig:
     vllm_source: VllmSource | None = None
     vllm_version: str | None = None
     vllm_nightly: UpstreamVllmNightly | None = field(default=None, metadata={"fingerprint_omit_value": None})
+    vllm_release: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
     vllm_plugin_requirements: tuple[str, ...] = ()
     object_store_load_mode: ObjectStoreLoadMode = ObjectStoreLoadMode.STREAM
     vllm_extra_args: tuple[str, ...] = ()
@@ -129,6 +131,10 @@ class ServeConfig:
             raise ValueError("vllm_version requires vllm_source=upstream")
         if self.vllm_nightly is not None and self.vllm_version is None:
             raise ValueError("vllm_nightly requires the exact vllm_version its commit index publishes")
+        if self.vllm_release is not None:
+            if self.vllm_source not in (None, VllmSource.MARIN_FORK):
+                raise ValueError("vllm_release names a Marin fork release and requires vllm_source=marin_fork")
+            vllm_gpu_release(self.vllm_release)
         if self.backend is not ServeBackend.VLLM and (self.vllm_source is not None or self.vllm_plugin_requirements):
             raise ValueError("vLLM source and plugins require the vLLM backend")
         if self.pipeline_parallel_size < 1:

@@ -242,6 +242,33 @@ serve:
     assert launcher.cache_identity() != vllm_launcher(replace(engine, nightly=None)).cache_identity()
 
 
+def test_gpu_catalog_can_name_another_marin_vllm_release(tmp_path):
+    release = "marin-vllm-gpu-20261212-ea031fb0a6d6"
+    body = f"""\
+name: release-smoke
+location: org/model
+resource_hint:
+  gpu:
+    GB200: 4
+  memory: 128g
+serve:
+  tensor_parallel_size: 4
+  auto_overrides: false
+  vllm_release: {release}
+"""
+    model = load_model_config(_write(tmp_path, "release.yaml", body))
+    choice = AcceleratorChoice(platform=Platform.GPU, gpu_type="GB200", gpu_count=4)
+    engine = inference_config_for_model(model, choice, env_vars={}, priority=job_pb2.PRIORITY_BAND_INHERIT).engine
+
+    launcher = vllm_launcher(engine)
+    assert launcher.release.release_tag == release
+    assert launcher.cache_identity() != vllm_launcher(replace(engine, release=None)).cache_identity()
+
+    with pytest.raises(ParsingError) as error:
+        load_model_config(_write(tmp_path, "unknown.yaml", body.replace(release, "marin-vllm-gpu-missing")))
+    assert "unknown vLLM GPU release" in str(error.value.__cause__)
+
+
 def test_gpu_lowering_sets_catalog_owned_runai_request_timeout():
     model = ModelConfig(
         name="large-s3-model",

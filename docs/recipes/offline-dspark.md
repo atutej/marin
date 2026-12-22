@@ -180,7 +180,9 @@ teacher activations.
 ## Serve a Mochi draft
 
 Serving Mochi drafts requires ShortConv state to survive rejected proposals.
-The promoted wheel needs the upstream fix for that verification path.
+The fix is in the Marin vLLM release `marin-vllm-gpu-20261212-ea031fb0a6d6`, newer
+than the global pin, so SPEED-Bench serves Mochi drafts through the catalog entry
+`mochi-sft-step400407-vllm-20261212`, which names that release.
 [ShortConv verifier fix](https://github.com/marin-community/vllm/pull/140)
 
 The Mochi fit stage publishes a SkyRL-ready checkpoint under `MARIN_PREFIX`
@@ -273,9 +275,10 @@ draft's SkyRL manifest. A draft on the Hugging Face Hub is given as
 `NAMESPACE/REPO@COMMIT` instead. Concurrency 32 and temperature 1.0 follow the SPEED-Bench
 paper's qualitative setting. Each turn may add up to 16,384 new tokens, so
 reasoning replies seldom reach the cap.
-The output directory holds each arm's AIPerf artifacts and server counters, and
-`summary.json`, which records both throughputs, the speedup and the acceptance
-lengths. To compare another draft against the same baseline, pass that output
+Each arm's AIPerf artifacts and server counters reach the output directory as
+the arm finishes, beside `settings.json`, so a failed draft arm still leaves a
+reusable baseline. When both arms succeed it also receives `summary.json`,
+which records both throughputs, the speedup and the acceptance lengths. To compare another draft against the same baseline, pass that output
 directory as `--baseline-from`: the job copies its no-draft arm instead of
 serving the model again, after checking that the model, accelerator, sampling,
 AIPerf version and vLLM build match.

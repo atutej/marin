@@ -9,7 +9,8 @@ arms' output token throughput as AIPerf measures it, at the same client concurre
 throughput is recorded beside it as a cross-check. Acceptance length per category comes from vLLM's per-request
 speculative-decoding metrics through ``aiperf speed-bench-report``.
 Run it as an Iris CPU job, as ``docs/recipes/offline-dspark.md`` shows; it starts each server as a child job. The
-output directory receives each arm's AIPerf artifacts, its acceptance report, and ``summary.json``.
+output directory receives each arm's AIPerf artifacts as the arm finishes, the settings a reused baseline must
+match, the acceptance report, and ``summary.json``.
 
 ``prepare`` rebuilds the prompt file with the SPEED-Bench preparation script AIPerf vendors from NVIDIA, which fills
 the dataset's placeholder rows from their pinned sources. One source, ``cais/hle``, is gated, so it needs a Hugging
@@ -56,6 +57,8 @@ SPEED_BENCH_TURNS = 1138
 SPEED_BENCH_ROW_FIELDS = ("question_id", "category", "messages")
 BASELINE_ARM = "no-draft"
 DRAFT_ARM = "dspark"
+# Written with the no-draft arm; --baseline-from checks a later run against it.
+SETTINGS_FILE = "settings.json"
 PER_REQUEST_SPEC_METRICS = "--per-request-spec-decode-metrics=summary"
 # AIPerf sizes its process pool from the host's CPU count, not the job's CPU request; each process loads the
 # tokenizer, so an uncapped pool on a large node exceeds the job's memory. Each worker drives many requests.
@@ -205,7 +208,9 @@ def _run_arm(
     data: Path,
     sampling: Sampling,
     scratch: Path,
+    destination: StoragePath,
 ) -> ArmResult:
+    """Serve ``model``, profile it, and store the arm under ``destination`` before checking its request count."""
     out = scratch / name
     config = inference_config_for_model(
         model,
@@ -230,8 +235,9 @@ def _run_arm(
             out,
         )
         server = window.finish()
-    throughput = _output_tokens_per_second(out)
     (out / "server_metrics.json").write_text(server.model_dump_json(indent=2) + "\n")
+    (destination / name).upload_from(str(out), recursive=True)
+    throughput = _output_tokens_per_second(out)
     return ArmResult(artifacts=out, output_tokens_per_second=throughput, server=server)
 
 
@@ -241,7 +247,7 @@ def _json_value(value: dict) -> dict:
 
 def _reuse_baseline(source: StoragePath, settings: dict, scratch: Path) -> ArmResult:
     """Copy the no-draft arm of an earlier run in ``source`` after checking every baseline setting matches."""
-    earlier = json.loads((source / "summary.json").read_text())
+    earlier = json.loads((source / SETTINGS_FILE).read_text())
     mismatched = [key for key, value in settings.items() if earlier[key] != value]
     if mismatched:
         raise click.BadParameter(f"{source} ran with different {', '.join(mismatched)}", param_hint="--baseline-from")
@@ -353,7 +359,7 @@ def run(
     band = priority_band_value(priority)
     sampling = Sampling(concurrency, max_output_tokens, temperature)
     # Everything a reused no-draft arm must share with this run, round-tripped through JSON so it compares equal
-    # to an earlier run's summary.json.
+    # to an earlier run's settings.json.
     settings = _json_value(
         {
             "model": model_name,
@@ -368,13 +374,16 @@ def run(
         scratch = Path(directory)
         data = _download_prompts(scratch)
         arms = scratch / "arms"
+        # Each arm is stored as soon as it finishes, so a failed draft arm leaves a baseline --baseline-from reuses.
+        (destination / SETTINGS_FILE).write_text(json.dumps(settings, indent=2) + "\n")
         if baseline_from is None:
-            baseline_result = _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms)
+            baseline_result = _run_arm(BASELINE_ARM, baseline, accelerator, band, data, sampling, arms, destination)
         else:
             baseline_result = _reuse_baseline(StoragePath(baseline_from), settings, arms)
+            (destination / BASELINE_ARM).upload_from(str(baseline_result.artifacts), recursive=True)
         results = {
             BASELINE_ARM: baseline_result,
-            DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms),
+            DRAFT_ARM: _run_arm(DRAFT_ARM, drafted, accelerator, band, data, sampling, arms, destination),
         }
         throughput = {arm: result.output_tokens_per_second for arm, result in results.items()}
         server_throughput = {arm: result.server.generation_tokens_per_second for arm, result in results.items()}
@@ -392,8 +401,10 @@ def run(
             "server_mean_acceptance_length": spec.mean_acceptance_length,
             "accept_length": _accept_lengths(results[DRAFT_ARM].artifacts),
         }
-        (arms / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        destination.upload_from(str(arms), recursive=True)
+        (destination / DRAFT_ARM / "speed_bench_report.csv").write_text(
+            (results[DRAFT_ARM].artifacts / "speed_bench_report.csv").read_text()
+        )
+        (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     click.echo(json.dumps(summary, indent=2))
 
 

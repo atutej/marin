@@ -455,8 +455,7 @@ def _store_rows(
     header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
     and training takes none, so the two splits never share a prompt.
 
-    ``STORE_READERS`` shards are read at once, since reads mostly wait on object storage. Rows are yielded in
-    shard order, so the output does not depend on how many shards are read at once.
+    Rows are yielded in shard order, so the output does not depend on how many shards are read at once.
     """
     read = partial(_shard_rows, plan=plan, header=header, eos_token_id=eos_token_id, config=config, split=split)
     shards = iter(plan.shards)

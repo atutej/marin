@@ -8,13 +8,18 @@ from functools import partial
 from types import MappingProxyType
 
 from marin.execution.lazy import ArtifactStep
+from marin.training.drafting.dspark_data import TokenizedStores
 
 from experiments.post_training.drafting import mochi
 from experiments.post_training.drafting.dspark_recipe import MOCHI_STEP_400407, HiddenStateSource, OfflineDSpark
 from experiments.post_training.drafting.mochi_mix import scaled_mix, smoke_mix
 
-# A preset builds a complete recipe for an output prefix and returns the mix it trains on.
-Preset = Callable[[str], tuple[OfflineDSpark, ArtifactStep]]
+# A preset builds a complete recipe for an output prefix and returns the mix it trains on, or None when it reads
+# tokenized stores.
+Preset = Callable[[str], tuple[OfflineDSpark, ArtifactStep | None]]
+
+# The Hero SFT run's tokenized stores, which share Mochi's tokenizer and live in CoreWeave storage.
+_HERO_SFT_STORES = "experiments/grug/moe_hero_ep/hero_sft_stores_2026_09_29.json"
 
 # The Mochi teacher's deployment, shared by every Mochi preset.
 _on_mochi = partial(
@@ -23,6 +28,15 @@ _on_mochi = partial(
     hidden_states=HiddenStateSource.CACHED_ACTIVATIONS,
     teacher_replicas=8,
     trainer_ranks=1,
+)
+
+# Training against Mochi served live: an eight-node EP32 teacher job and one four-GPU trainer task.
+_on_live_mochi = partial(
+    OfflineDSpark,
+    teacher=MOCHI_STEP_400407,
+    hidden_states=HiddenStateSource.LIVE_TEACHER,
+    teacher_replicas=32,
+    trainer_ranks=4,
 )
 
 
@@ -82,11 +96,23 @@ def _mochi_agentic_50m_two_layer(prefix: str) -> tuple[OfflineDSpark, ArtifactSt
     return recipe, mix
 
 
+def _mochi_live_smoke(prefix: str) -> tuple[OfflineDSpark, None]:
+    recipe = _on_live_mochi(
+        stores=TokenizedStores(manifest=_HERO_SFT_STORES, train_tokens=20_000_000, validation_rows=50),
+        max_steps=3,
+        max_anchors=1024,
+        draft_layers=1,
+        draft_intermediate_size=4096,
+    )
+    return recipe, None
+
+
 PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
     {
         "mochi-agentic": _mochi_agentic,
         "mochi-agentic-epoch": _mochi_agentic_epoch,
         "mochi-agentic-50m": _mochi_agentic_50m,
         "mochi-agentic-50m-two-layer": _mochi_agentic_50m_two_layer,
+        "mochi-live-smoke": _mochi_live_smoke,
     }
 )

@@ -19,11 +19,15 @@ from time import monotonic
 
 import requests
 from datasets import Dataset, load_from_disk
+from iris.rpc import job_pb2
+from marin.evaluation.eval_env import EVAL_RUNTIME_ENV_KEYS, env_vars_from_keys
+from marin.evaluation.hardware import Platform
+from marin.evaluation.serving_config import inference_config_for_model
 from marin.execution.fingerprint import canonical_json
 from marin.execution.lazy import ArtifactStep, StepContext, artifact_identity, lower
 from marin.execution.step_runner import StepRunner
 from marin.external_dependencies import VLLM_GPU_RELEASE
-from marin.inference.config import InferenceModelConfig, ServingGeometry
+from marin.inference.config import InferenceModelConfig, RemoteInferenceConfig, ServingGeometry
 from marin.inference.iris_vllm import (
     IrisVllmLaunch,
     iris_vllm_followers,
@@ -49,11 +53,13 @@ from marin.training.drafting.dspark_data import (
 )
 from marin.training.drafting.dspark_distillation import (
     HIDDEN_STATES_DIR,
+    RESUME_DIR,
     DraftRecipe,
     DSparkExport,
     TrainedDraft,
     extraction_config,
     train_cached_draft,
+    train_live_draft,
 )
 from rigging.filesystem.buckets import filesystem_for
 from rigging.filesystem.cluster_config import marin_temp_bucket
@@ -61,6 +67,8 @@ from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import Duration, ExponentialBackoff
 from safetensors.torch import load_file
 
+from experiments.evaluation.fleet import MARIN_EVAL_HARDWARE
+from experiments.evaluation.models import models
 from vendor.skyrl.marinskyrl.model_manifest import MODEL_MANIFEST_FILENAME, snapshot_model_manifest
 
 logger = logging.getLogger(__name__)
@@ -87,6 +95,12 @@ _SHORT_CONV_COMPILATION = json.dumps(
     }
 )
 _STREAMER = json.dumps({"distributed": True, "concurrency": 4, "memory_limit": 8 * 1024**3})
+# The live teacher serves the catalog entry with prefill settings in place of its chat settings.
+_LIVE_TEACHER_ENTRY = "mochi-sft-step400407"
+# Longer prompts prefill in chunks. The MoE workspace grows with tokens per step times the expert-parallel size, so
+# whole 32K-token steps run out of memory at EP8 and EP32.
+_LIVE_PREFILL_CHUNK = 8192
+_LIVE_MAX_NUM_SEQS = 8
 
 
 class Sample(StrEnum):
@@ -96,6 +110,16 @@ class Sample(StrEnum):
 
 @dataclass(frozen=True)
 class CachedTraining:
+    output: str
+    teacher: str
+    teacher_identity: str
+    prepared: str
+    recipe: DraftRecipe
+    sample: Sample
+
+
+@dataclass(frozen=True)
+class LiveTraining:
     output: str
     teacher: str
     teacher_identity: str
@@ -177,6 +201,91 @@ def checkpoint_step(
         build_config=config,
         deps=(teacher, prepared),
     )
+
+
+def live_checkpoint_step(
+    teacher: ArtifactStep,
+    teacher_subdirectory: str,
+    prepared: ArtifactStep,
+    recipe: DraftRecipe,
+    version: str,
+    sample: Sample,
+) -> ArtifactStep[DSparkExport]:
+    """Bind Mochi training against a live teacher to the teacher and prepared mix."""
+
+    identity = artifact_identity(teacher)
+
+    def config(ctx: StepContext) -> LiveTraining:
+        return LiveTraining(
+            output=ctx.output_path,
+            teacher=str(StoragePath(ctx.artifact_path(teacher)) / teacher_subdirectory),
+            teacher_identity=identity,
+            prepared=ctx.artifact_path(prepared),
+            recipe=recipe,
+            sample=sample,
+        )
+
+    return ArtifactStep(
+        name="checkpoints/dspark/mochi-live",
+        version=version,
+        artifact_type=DSparkExport,
+        run=_train_live,
+        build_config=config,
+        deps=(teacher, prepared),
+    )
+
+
+def live_teacher_inference(teacher: str, recipe: DraftRecipe) -> RemoteInferenceConfig:
+    """Serve Mochi on ``recipe.teacher_replicas`` GB200 ranks with the prefill stage's engine settings."""
+
+    entry = models()[_LIVE_TEACHER_ENTRY]
+    serve = replace(
+        entry.serve,
+        data_parallel_size=recipe.teacher_replicas,
+        # Leaves room for extracting hidden states: writing one 5-tap 32K-token sequence took 9 GiB at 0.90.
+        gpu_memory_utilization=0.85,
+        max_model_len=recipe.data.max_sequence_length + 1,
+        max_num_batched_tokens=_LIVE_PREFILL_CHUNK,
+        max_num_seqs=_LIVE_MAX_NUM_SEQS,
+        tool_call_parser=None,
+        reasoning_parser=None,
+        vllm_extra_args=(
+            "--enable-expert-parallel",
+            "--attention-backend=FLASHINFER",
+            "--moe-backend=triton",
+            "--no-enable-prefix-caching",
+            f"--model-loader-extra-config={_STREAMER}",
+            f"--compilation-config={_SHORT_CONV_COMPILATION}",
+        ),
+    )
+    model = replace(entry, location=teacher, serve=serve)
+    return inference_config_for_model(
+        model,
+        MARIN_EVAL_HARDWARE.select(model, Platform.GPU, override=None),
+        env_vars=env_vars_from_keys(EVAL_RUNTIME_ENV_KEYS),
+        priority=job_pb2.PRIORITY_BAND_INHERIT,
+    )
+
+
+def _train_live(config: LiveTraining) -> DSparkExport:
+    checkpoint_store = StoragePath(config.output) / RESUME_DIR
+    with TemporaryDirectory(prefix="mochi-dspark-live-") as directory:
+        scratch = Path(directory)
+        _, split = _stage_data(config.prepared, scratch, config.sample)
+        draft = train_live_draft(
+            teacher=config.teacher,
+            teacher_identity=config.teacher_identity,
+            recipe=config.recipe,
+            scratch=scratch,
+            split=split,
+            teacher_inference=live_teacher_inference(config.teacher, config.recipe),
+            checkpoint_store=checkpoint_store,
+        )
+        destination = StoragePath(config.output) / draft.result.hf_subdirectory
+        identity = _publish_draft(draft, destination)
+    if checkpoint_store.exists():
+        checkpoint_store.rmtree()
+    return draft.result.model_copy(update={"source_identity": identity})
 
 
 def _publish_draft(draft: TrainedDraft, destination: StoragePath) -> str:

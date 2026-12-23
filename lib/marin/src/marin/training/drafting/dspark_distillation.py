@@ -7,23 +7,31 @@ import json
 import logging
 import math
 import os
+import socket
 import subprocess
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Literal, Protocol
 
 import numpy as np
+import requests
 import rigging
+from iris.cluster.client.job_info import get_job_info
 from levanter.compat.hf_checkpoints import SAFE_TENSORS_INDEX_NAME
 from rigging.filesystem.storage_path import StoragePath
+from rigging.timing import Duration, ExponentialBackoff
 from safetensors import safe_open
 from transformers.utils import CONFIG_NAME
 
 from marin.execution.artifact import Artifact
 from marin.external_dependencies import VLLM_GPU_RELEASE
-from marin.inference.config import InferenceModelConfig
+from marin.inference.config import InferenceModelConfig, RemoteInferenceConfig, VllmEngineConfig
+from marin.inference.iris import remote_inference
 from marin.inference.vllm_server import IsolatedCudaVllm, VllmEnvironment, VllmLauncherWithEnvironment, VllmType
 from marin.training.drafting.activation_store import OBJECT_STORE_BACKEND
 from marin.training.drafting.checkpoint_sync import CheckpointSync
@@ -48,7 +56,7 @@ from marin.training.drafting.dspark_data import (
 logger = logging.getLogger(__name__)
 
 SPECULATORS_REPOSITORY = "https://github.com/atutej/speculators.git"
-SPECULATORS_REVISION = "77eaa2390cab54ff7e5315345137394ee44b7a98"
+SPECULATORS_REVISION = "eeb5560d14f1ab8f03d27c157b4bd06bb50a38cb"
 VLLM_SOURCE_COMMIT = "47a8e415bff17b9376f02d9b92edcc67e962eaee"
 _TEACHER_PORT = 18000
 HF_DRAFT_SUBDIRECTORY = "hf"
@@ -68,6 +76,33 @@ _SPECULATOR_TYPE = "dspark"
 _SAMPLE_FROM_ANCHOR = True
 _ENABLE_CONFIDENCE_HEAD = True
 _CONFIDENCE_HEAD_WITH_MARKOV = True
+MOONCAKE_REQUIREMENT = "mooncake-transfer-engine-cuda13==0.3.14"
+HS_CONNECTORS_REQUIREMENT = (
+    f"hs-connectors @ git+{SPECULATORS_REPOSITORY}@{SPECULATORS_REVISION}#subdirectory=hs_connectors"
+)
+_MOONCAKE_RPC_PORT = 50051
+_MOONCAKE_METADATA_SERVER = "P2PHANDSHAKE"
+_MOONCAKE_PROTOCOL = "rdma"
+# Full-length sequences each teacher GPU can hold until the trainer reads and deletes them.
+_TEACHER_SLOTS_PER_GPU = 16
+# Each teacher GPU writes this many samples at once, each staged in the writer's local buffer.
+_TEACHER_WRITER_THREADS = 4
+# Speculators' data workers each fetch one sample at a time, so a live teacher sees trainer ranks times this many
+# requests in flight. Each worker also holds its samples in host memory: at 32K tokens, sixteen workers per rank
+# with two prefetched batches exceeded a GB200 node's 768 GB.
+_LIVE_DATA_WORKERS_PER_RANK = 8
+_LIVE_PREFETCH_FACTOR = 1
+# Samples each trainer rank requests ahead of its dataloader; they wait in the teacher's store rather than trainer
+# memory. With four ranks and the workers' own requests, a 32-GPU teacher sees about four per GPU, the load at which
+# its prefill peaked.
+_LIVE_GENERATION_LOOKAHEAD_PER_RANK = 24
+_FILE_DATA_WORKERS_PER_RANK = 2
+_FILE_PREFETCH_FACTOR = 2
+_MOONCAKE_MASTER_TIMEOUT = Duration.from_seconds(60)
+_UTILIZATION_LOG_INTERVAL = Duration.from_seconds(30)
+_VLLM_PROMPT_TOKENS = "vllm:prompt_tokens_total"
+_VLLM_RUNNING = "vllm:num_requests_running"
+_VLLM_WAITING = "vllm:num_requests_waiting"
 _PREPARE_TRAINER_INPUTS = """
 import json
 import sys
@@ -254,20 +289,155 @@ def _require_training_rows(split: PreparedSplits, ranks: int) -> None:
         raise ValueError("Each prepared split needs at least one usable row per trainer rank")
 
 
-def extraction_config(recipe: DraftRecipe, hidden_states: Path) -> tuple[dict, dict]:
-    """Return vLLM speculative-decoding and KV-transfer configs for teacher prefill."""
-
-    speculative = {
+def _extraction_speculative_config(recipe: DraftRecipe) -> dict:
+    return {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
         "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": list(recipe.extraction_taps)}},
     }
+
+
+def extraction_config(recipe: DraftRecipe, hidden_states: Path) -> tuple[dict, dict]:
+    """Return vLLM speculative-decoding and KV-transfer configs for teacher prefill."""
+
     transfer = {
         "kv_connector": "ExampleHiddenStatesConnector",
         "kv_role": "kv_producer",
         "kv_connector_extra_config": {"shared_storage_path": str(hidden_states)},
     }
-    return speculative, transfer
+    return _extraction_speculative_config(recipe), transfer
+
+
+def sequence_bytes(recipe: DraftRecipe) -> int:
+    """Return the bf16 hidden states of one full-length sequence; 1.5 GiB for Mochi at 32K tokens."""
+    return (recipe.data.max_sequence_length + 1) * len(recipe.extraction_taps) * recipe.data.shape.hidden_size * 2
+
+
+def _staging_bytes(payload: int) -> int:
+    """Return a Mooncake local buffer size for ``payload`` bytes with a quarter in reserve, in whole GiB."""
+    return math.ceil(1.25 * payload / 1024**3) * 1024**3
+
+
+def mooncake_extraction_config(recipe: DraftRecipe, master: str) -> tuple[dict, dict]:
+    """Return vLLM configs that write each prefill's hidden states to the Mooncake store at ``master``.
+
+    The connector resolves each teacher host's own address, so one config serves every node.
+    """
+
+    transfer = {
+        "kv_connector": "MooncakeHiddenStatesConnector",
+        "kv_connector_module_path": "hs_connectors.mooncake_hidden_states_connector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+            "mooncake": {
+                "master_server_address": master,
+                "metadata_server": _MOONCAKE_METADATA_SERVER,
+                "protocol": _MOONCAKE_PROTOCOL,
+                "global_segment_size": _TEACHER_SLOTS_PER_GPU * sequence_bytes(recipe),
+                # Mooncake's 2 GiB default cannot stage a 5-tap 32K-token sequence (2.25 GiB).
+                "local_buffer_size": _staging_bytes(_TEACHER_WRITER_THREADS * sequence_bytes(recipe)),
+                "num_writer_threads": _TEACHER_WRITER_THREADS,
+            }
+        },
+    }
+    return _extraction_speculative_config(recipe), transfer
+
+
+class TrainerHiddenStates(Protocol):
+    """Where the Speculators trainer reads teacher hidden states."""
+
+    def backend(self) -> tuple[str, dict[str, object]]:
+        """Return the Speculators hidden-states backend name and its settings."""
+        ...
+
+    def entrypoint(self) -> list[str]:
+        """Return the trainer arguments that follow the Python executable."""
+        ...
+
+    def packages(self) -> tuple[str, ...]:
+        """Return extra requirements for the trainer environment."""
+        ...
+
+    def environment(self) -> dict[str, str]:
+        """Return environment variables for the trainer processes."""
+        ...
+
+    def data_loading(self) -> tuple[int, int]:
+        """Return the dataloader workers per trainer rank and batches each prefetches."""
+        ...
+
+    def generation_lookahead(self) -> int:
+        """Return the samples each trainer rank requests ahead of its dataloader."""
+        ...
+
+
+@dataclass(frozen=True)
+class ActivationFiles:
+    """Safetensors activation files in a local directory or in object storage."""
+
+    root: StoragePath
+
+    @property
+    def _in_object_store(self) -> bool:
+        return self.root.scheme in ("s3", "gs")
+
+    def backend(self) -> tuple[str, dict[str, object]]:
+        return (OBJECT_STORE_BACKEND if self._in_object_store else "file"), {"hidden_states_path": str(self.root)}
+
+    def entrypoint(self) -> list[str]:
+        if self._in_object_store:
+            return [str(Path(__file__).with_name("speculators_storage.py"))]
+        return ["-m", "speculators.train"]
+
+    def packages(self) -> tuple[str, ...]:
+        # Install the checkout's bucket routing in the isolated trainer environment.
+        return (str(Path(rigging.__path__[0]).resolve().parents[1]),) if self._in_object_store else ()
+
+    def environment(self) -> dict[str, str]:
+        return {}
+
+    def data_loading(self) -> tuple[int, int]:
+        return _FILE_DATA_WORKERS_PER_RANK, _FILE_PREFETCH_FACTOR
+
+    def generation_lookahead(self) -> int:
+        return 0
+
+
+@dataclass(frozen=True)
+class MooncakeStore:
+    """Hidden states that the teacher writes to a Mooncake store and the trainer deletes after reading.
+
+    ``local_host`` is the trainer's address that the teacher hosts can reach, and ``sample_bytes`` the largest
+    sample a reader stages.
+    """
+
+    master: str
+    local_host: str
+    sample_bytes: int
+
+    def backend(self) -> tuple[str, dict[str, object]]:
+        return "mooncake", {
+            "mooncake_master": self.master,
+            "mooncake_metadata_server": _MOONCAKE_METADATA_SERVER,
+            "mooncake_protocol": _MOONCAKE_PROTOCOL,
+            "mooncake_global_segment_gib": 0,
+            "mooncake_local_buffer_gib": _staging_bytes(self.sample_bytes) // 1024**3,
+        }
+
+    def entrypoint(self) -> list[str]:
+        return ["-m", "speculators.train"]
+
+    def packages(self) -> tuple[str, ...]:
+        return (MOONCAKE_REQUIREMENT,)
+
+    def environment(self) -> dict[str, str]:
+        return {"MOONCAKE_LOCAL_HOSTNAME": self.local_host}
+
+    def data_loading(self) -> tuple[int, int]:
+        return _LIVE_DATA_WORKERS_PER_RANK, _LIVE_PREFETCH_FACTOR
+
+    def generation_lookahead(self) -> int:
+        return _LIVE_GENERATION_LOOKAHEAD_PER_RANK
 
 
 def validate_draft(checkpoint: Path, recipe: DraftRecipe, expected_mapping: np.ndarray) -> dict:
@@ -404,13 +574,14 @@ def _write_config_and_build_command(
     data: Path,
     scratch: Path,
     training: Path,
-    hidden_states: StoragePath,
+    hidden_states: TrainerHiddenStates,
     *,
     train_ratio: float,
     inputs: TrainerInputs,
     endpoint: str | None,
 ) -> list[str]:
-    object_store = hidden_states.scheme in ("s3", "gs")
+    backend, backend_settings = hidden_states.backend()
+    workers, prefetch = hidden_states.data_loading()
     train_config = {
         "speculator_type": _SPECULATOR_TYPE,
         "seed": recipe.seed,
@@ -426,15 +597,20 @@ def _write_config_and_build_command(
         "data": {
             "data_path": str(data / ARROW_DATASET_DIR),
             "train_data_ratio": train_ratio,
-            "hidden_states_backend": OBJECT_STORE_BACKEND if object_store else "file",
+            "hidden_states_backend": backend,
             "total_seq_len": recipe.data.max_sequence_length,
             "max_anchors": recipe.max_anchors,
-            "num_workers": 2,
-            "prefetch_factor": 2,
+            "num_workers": workers,
+            "prefetch_factor": prefetch,
         },
-        "backend": {"hidden_states_path": str(hidden_states)},
+        "backend": backend_settings,
         "generation": (
-            {"vllm_endpoint": endpoint, "on_missing": "generate", "on_generate": "delete"}
+            {
+                "vllm_endpoint": endpoint,
+                "on_missing": "generate",
+                "on_generate": "delete",
+                "generation_lookahead": hidden_states.generation_lookahead(),
+            }
             if endpoint is not None
             else {"on_missing": "raise"}
         ),
@@ -470,11 +646,7 @@ def _write_config_and_build_command(
     train = [python]
     if recipe.trainer_ranks > 1:
         train += ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={recipe.trainer_ranks}"]
-    if object_store:
-        train.append(str(Path(__file__).with_name("speculators_storage.py")))
-    else:
-        train.extend(["-m", "speculators.train"])
-    train.extend(["--config", str(config_path)])
+    train.extend([*hidden_states.entrypoint(), "--config", str(config_path)])
     return train
 
 
@@ -518,13 +690,18 @@ def _fit(
     teacher_identity: str,
     recipe: DraftRecipe,
     scratch: Path,
-    hidden_states: StoragePath,
+    hidden_states: TrainerHiddenStates,
     split: PreparedSplits,
     devices: str,
-    server_context: AbstractContextManager[VllmEnvironment | None],
+    teacher_endpoint: Callable[[str], AbstractContextManager[str | None]],
     checkpoint_store: StoragePath | None,
 ) -> TrainedDraft:
-    env = _speculators_environment(devices)
+    """Train in an isolated Speculators environment.
+
+    ``teacher_endpoint`` receives that environment's Python executable and yields the teacher's
+    OpenAI-compatible URL, or None when every hidden state is already cached.
+    """
+    env = {**_speculators_environment(devices), **hidden_states.environment()}
     data = scratch / "data"
     training = scratch / "checkpoints"
     decoder = draft_decoder_config(
@@ -534,15 +711,12 @@ def _fit(
         intermediate_size=recipe.intermediate_size,
     )
     (scratch / DRAFT_CONFIG_FILE).write_text(json.dumps(decoder, indent=2) + "\n")
-    # Install the checkout's bucket routing in the isolated trainer environment.
-    rigging_source = Path(rigging.__path__[0]).resolve().parents[1]
-    extra_packages = (str(rigging_source),) if hidden_states.scheme in ("s3", "gs") else ()
-    python = _install_speculators(scratch, env, extra_packages)
+    python = _install_speculators(scratch, env, hidden_states.packages())
     inputs = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env)
     logger.info("Training DSpark for %s for %d optimizer steps", teacher_identity, inputs.steps)
     # Without a store the checkpoints stay on this worker and a preempted attempt starts over.
     checkpoints = CheckpointSync(training, checkpoint_store) if checkpoint_store is not None else nullcontext()
-    with checkpoints, server_context as server:
+    with checkpoints, teacher_endpoint(python) as endpoint:
         train = _write_config_and_build_command(
             teacher_path,
             recipe,
@@ -553,7 +727,7 @@ def _fit(
             hidden_states,
             train_ratio=split.train_ratio,
             inputs=inputs,
-            endpoint=server.server_url if server is not None else None,
+            endpoint=endpoint,
         )
         subprocess.run(train, env=env, check=True)
     return _prepare_checkpoint(
@@ -597,10 +771,10 @@ def train_cached_draft(
         teacher_identity=teacher_identity,
         recipe=recipe,
         scratch=scratch,
-        hidden_states=hidden_states,
+        hidden_states=ActivationFiles(hidden_states),
         split=split,
         devices=devices,
-        server_context=nullcontext(),
+        teacher_endpoint=lambda _python: nullcontext(),
         checkpoint_store=None,
     )
 
@@ -643,16 +817,201 @@ def train_and_export(
             teacher_identity=teacher_identity,
             recipe=recipe,
             scratch=scratch,
-            hidden_states=StoragePath(str(hidden_states)),
+            hidden_states=ActivationFiles(StoragePath(str(hidden_states))),
             split=split,
             devices=trainer_devices,
-            server_context=_teacher_environment(teacher_path, recipe, hidden_states, teacher_devices),
+            teacher_endpoint=lambda _python: _local_teacher_url(
+                _teacher_environment(teacher_path, recipe, hidden_states, teacher_devices)
+            ),
             checkpoint_store=checkpoint_store,
         )
-        export = StoragePath(output) / draft.result.hf_subdirectory
-        export.mkdirs()
-        for name in draft.files:
-            (export / name).upload_from(str(draft.directory / name))
+        export = _publish(draft, output)
         if checkpoint_store.exists():
             checkpoint_store.rmtree()
-        return draft.result
+        return export
+
+
+@contextmanager
+def _local_teacher_url(server: VllmEnvironment) -> Iterator[str]:
+    with server:
+        yield server.server_url
+
+
+def _publish(draft: TrainedDraft, output: str) -> DSparkExport:
+    export = StoragePath(output) / draft.result.hf_subdirectory
+    export.mkdirs()
+    for name in draft.files:
+        (export / name).upload_from(str(draft.directory / name))
+    return draft.result
+
+
+def _task_address() -> str:
+    info = get_job_info()
+    if info is None:
+        raise ValueError("Live Mochi training needs an Iris task address that the teacher job can reach")
+    return info.advertise_host
+
+
+def _master_is_listening() -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", _MOONCAKE_RPC_PORT), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def _mooncake_master(python: str) -> Iterator[None]:
+    """Run the Mooncake master from the trainer environment while the context is open."""
+    env = dict(os.environ)
+    # The CUDA 13 Mooncake build loads libcudart.so.13, which the trainer's torch wheels install.
+    cuda_runtime = sorted(Path(python).parents[1].glob("lib/python*/site-packages/nvidia/cu13/lib"))
+    if cuda_runtime:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(cuda_runtime[0]), env.get("LD_LIBRARY_PATH"))))
+    command = [
+        str(Path(python).with_name("mooncake_master")),
+        f"--rpc_port={_MOONCAKE_RPC_PORT}",
+        "--rpc_thread_num=8",
+        "--enable_disk_eviction=false",
+        "--logtostderr=true",
+    ]
+    with subprocess.Popen(command, env=env) as master:
+        try:
+            ExponentialBackoff(initial=0.25, maximum=2).wait_until_or_raise(
+                lambda: master.poll() is not None or _master_is_listening(),
+                timeout=_MOONCAKE_MASTER_TIMEOUT,
+                error_message="The Mooncake master did not start listening",
+            )
+            if master.poll() is not None:
+                raise RuntimeError(f"The Mooncake master exited with status {master.returncode}")
+            yield
+        finally:
+            master.terminate()
+
+
+def mooncake_teacher_inference(
+    base: RemoteInferenceConfig, recipe: DraftRecipe, *, master: str, served_name: str
+) -> RemoteInferenceConfig:
+    """Add Mooncake hidden-state extraction to a teacher's serving configuration.
+
+    ``served_name`` must equal the trainer's verifier path, which Speculators checks against the endpoint.
+    """
+    if not isinstance(base.engine, VllmEngineConfig):
+        raise ValueError("Mooncake extraction requires a vLLM teacher")
+    speculative, transfer = mooncake_extraction_config(recipe, master)
+    engine = replace(
+        base.engine,
+        extra_requirements=(*base.engine.extra_requirements, HS_CONNECTORS_REQUIREMENT, MOONCAKE_REQUIREMENT),
+        extra_args=(
+            *base.engine.extra_args,
+            f"--speculative-config={json.dumps(speculative)}",
+            f"--kv-transfer-config={json.dumps(transfer)}",
+        ),
+    )
+    return replace(base, model=replace(base.model, api_model=served_name), engine=engine)
+
+
+def _metric_totals(text: str) -> dict[str, float]:
+    """Sum each tracked vLLM metric over its engines and labels in a Prometheus exposition."""
+    totals = dict.fromkeys((_VLLM_PROMPT_TOKENS, _VLLM_RUNNING, _VLLM_WAITING), 0.0)
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        metric = name.split("{", 1)[0]
+        if metric in totals:
+            totals[metric] += float(value.split()[0])
+    return totals
+
+
+def _trainer_gpus() -> str:
+    result = subprocess.run(
+        ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return " ".join(
+        f"{util.strip()}%/{int(memory) / 1024:.0f}GiB"
+        for util, memory in (line.split(",") for line in result.stdout.splitlines())
+    )
+
+
+@contextmanager
+def _utilization_log(metrics_url: str) -> Iterator[None]:
+    """Log trainer GPU use and the teacher's prompt throughput and queue every interval while training runs."""
+
+    stop = threading.Event()
+
+    def run() -> None:
+        previous = None
+        while not stop.wait(_UTILIZATION_LOG_INTERVAL.to_seconds()):
+            try:
+                totals = _metric_totals(requests.get(metrics_url, timeout=10).text)
+                now = time.monotonic()
+                rate = (totals[_VLLM_PROMPT_TOKENS] - previous[1]) / (now - previous[0]) if previous is not None else 0.0
+                previous = (now, totals[_VLLM_PROMPT_TOKENS])
+                logger.info(
+                    "Utilization: trainer GPUs %s; teacher %.0f prompt tokens/s, %d running, %d waiting",
+                    _trainer_gpus(),
+                    rate,
+                    totals[_VLLM_RUNNING],
+                    totals[_VLLM_WAITING],
+                )
+            except Exception:
+                # Monitoring must never stop training; the next interval tries again.
+                logger.exception("Could not sample utilization")
+
+    thread = threading.Thread(target=run, name="dspark-utilization", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+@contextmanager
+def _mooncake_teacher_url(python: str, teacher: RemoteInferenceConfig) -> Iterator[str]:
+    with _mooncake_master(python), remote_inference(teacher) as session:
+        session.wait_until_ready()
+        if session.metrics_url is None:
+            raise ValueError("The live teacher must expose vLLM metrics")
+        with _utilization_log(session.metrics_url):
+            yield session.model.endpoint.base_url
+
+
+def train_live_draft(
+    *,
+    teacher: str,
+    teacher_identity: str,
+    recipe: DraftRecipe,
+    scratch: Path,
+    split: PreparedSplits,
+    teacher_inference: RemoteInferenceConfig,
+    checkpoint_store: StoragePath,
+) -> TrainedDraft:
+    """Train against a teacher served as its own Iris job and identify the model files to publish.
+
+    ``scratch/data`` holds the staged prepared dataset, and ``checkpoint_store`` mirrors step checkpoints so a
+    preempted attempt resumes. This task runs the Mooncake master and the trainer;
+    the teacher writes each requested sequence's hidden states to the store, and the trainer deletes them once
+    read, so no activations reach object storage.
+    """
+
+    require_supported_vllm_release()
+    _require_training_rows(split, recipe.trainer_ranks)
+    host = _task_address()
+    store = MooncakeStore(master=f"{host}:{_MOONCAKE_RPC_PORT}", local_host=host, sample_bytes=sequence_bytes(recipe))
+    teacher_path = scratch / "teacher"
+    _stage_frozen_weights(StoragePath(teacher), teacher_path)
+    served = mooncake_teacher_inference(teacher_inference, recipe, master=store.master, served_name=str(teacher_path))
+    return _fit(
+        teacher_path=teacher_path,
+        teacher_identity=teacher_identity,
+        recipe=recipe,
+        scratch=scratch,
+        hidden_states=store,
+        split=split,
+        devices=",".join(_worker_gpu_devices().split(",")[: recipe.trainer_ranks]),
+        teacher_endpoint=lambda python: _mooncake_teacher_url(python, served),
+        checkpoint_store=checkpoint_store,
+    )

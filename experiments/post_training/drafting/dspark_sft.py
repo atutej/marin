@@ -30,10 +30,16 @@ from rigging.filesystem.storage_path import StoragePath
 from experiments.models import ModelConfig, download_model
 from experiments.post_training.drafting import mochi
 from experiments.post_training.drafting.dspark_presets import PRESETS
-from experiments.post_training.drafting.dspark_recipe import CompletedSFT, HiddenStateSource, OfflineDSpark
+from experiments.post_training.drafting.dspark_recipe import (
+    CompletedSFT,
+    HiddenStateSource,
+    OfflineDSpark,
+    TeacherFamily,
+)
 
 _RECIPE_VERSION = "2026.11.24"
 _MOCHI_CHECKPOINT_VERSION = "2026.11.25"
+_MOCHI_LIVE_VERSION = "2026.12.22"
 
 
 def _adopt_input(source: str, *, version: str | None = None) -> ArtifactStep:
@@ -111,6 +117,15 @@ def artifacts(
             _MOCHI_CHECKPOINT_VERSION,
             config.mochi_sample,
         )
+    elif config.teacher.family is TeacherFamily.MOCHI:
+        draft = mochi.live_checkpoint_step(
+            teacher,
+            config.teacher.relative_path,
+            prepared,
+            mochi.cached_recipe(recipe, config.mochi_sample),
+            _MOCHI_LIVE_VERSION,
+            config.mochi_sample,
+        )
     else:
         draft = apply(
             f"checkpoints/dspark/{family}",
@@ -165,10 +180,13 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
         train, validation = inspect_mix(StoragePath(recipe.data))
         data_report = {"train_shards": len(train), "validation_shards": len(validation)}
     resources = {"gpus": settings.trainer_ranks}
-    if recipe.hidden_states is HiddenStateSource.LIVE_TEACHER:
-        resources["gpus"] += settings.teacher_replicas
-    else:
+    if recipe.hidden_states is HiddenStateSource.CACHED_ACTIVATIONS:
         resources["prefill_gpus"] = settings.teacher_replicas
+    elif recipe.teacher.family is TeacherFamily.MOCHI:
+        # The training task launches the teacher as its own Iris job.
+        resources["teacher_job_gpus"] = settings.teacher_replicas
+    else:
+        resources["gpus"] += settings.teacher_replicas
     return {
         "decoder": decoder,
         "extraction_taps": settings.extraction_taps,

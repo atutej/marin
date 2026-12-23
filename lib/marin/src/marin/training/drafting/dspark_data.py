@@ -7,11 +7,13 @@ import hashlib
 import json
 import math
 import struct
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from itertools import batched
+from functools import partial
+from itertools import batched, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -41,6 +43,8 @@ TOKEN_FREQUENCIES_FILE = "token_frequencies.json"
 SPLITS_FILE = "splits.json"
 STORE_EXEMPLAR = {"input_ids": np.zeros(0, dtype=np.int32)}
 STORE_READ_ROWS = 64
+# Store shards read at once; each read mostly waits on object storage.
+STORE_READERS = 16
 HOLDOUT_OVERSAMPLE = 2
 PROMPT_HASH_BYTES = 8
 TRAIN_SPLIT = "train"
@@ -403,6 +407,41 @@ def _prompt_fraction(prompt: np.ndarray) -> float:
     return int.from_bytes(digest, "little") / 2 ** (8 * PROMPT_HASH_BYTES)
 
 
+def _shard_rows(
+    shard: StoreShard,
+    plan: StorePlan,
+    header: tuple[int, ...],
+    eos_token_id: int,
+    config: DraftDataConfig,
+    split: Split,
+) -> list[tuple[bytes, dict]]:
+    """Return one shard's training rows for ``split``, in row order."""
+    rows = []
+    store = TreeStore.open(STORE_EXEMPLAR, shard.path, mode="r", cache_metadata=True)
+    for start in range(0, shard.rows, STORE_READ_ROWS):
+        indices = [
+            index
+            for index in range(start, min(start + STORE_READ_ROWS, shard.rows))
+            if _sampled(index, plan.keep_fraction)
+        ]
+        if not indices:
+            continue
+        for row in store.get_batch_sync(indices):
+            ids = np.asarray(row["input_ids"], dtype=np.int32)
+            headers = _header_positions(ids, header)
+            if not len(headers):
+                continue
+            held_out = _prompt_fraction(ids[: headers[0]]) < plan.holdout_fraction
+            if held_out != (split is Split.VALIDATION):
+                continue
+            mask = assistant_mask(ids, header)
+            if ids[-1] == eos_token_id:
+                mask[-1] = False
+            if training_row := _training_row(ids, mask, config):
+                rows.append(training_row)
+    return rows
+
+
 def _store_rows(
     plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig, split: Split
 ) -> Iterator[tuple[bytes, dict]]:
@@ -415,34 +454,26 @@ def _store_rows(
     A conversation belongs to the holdout when the hash of its prompt, the tokens before its first assistant
     header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
     and training takes none, so the two splits never share a prompt.
+
+    ``STORE_READERS`` shards are read at once, since reads mostly wait on object storage. Rows are yielded in
+    shard order, so the output does not depend on how many shards are read at once.
     """
+    read = partial(_shard_rows, plan=plan, header=header, eos_token_id=eos_token_id, config=config, split=split)
+    shards = iter(plan.shards)
     yielded = 0
-    for shard in plan.shards:
-        store = TreeStore.open(STORE_EXEMPLAR, shard.path, mode="r", cache_metadata=True)
-        for start in range(0, shard.rows, STORE_READ_ROWS):
-            indices = [
-                index
-                for index in range(start, min(start + STORE_READ_ROWS, shard.rows))
-                if _sampled(index, plan.keep_fraction)
-            ]
-            if not indices:
-                continue
-            for row in store.get_batch_sync(indices):
-                ids = np.asarray(row["input_ids"], dtype=np.int32)
-                headers = _header_positions(ids, header)
-                if not len(headers):
-                    continue
-                held_out = _prompt_fraction(ids[: headers[0]]) < plan.holdout_fraction
-                if held_out != (split is Split.VALIDATION):
-                    continue
-                mask = assistant_mask(ids, header)
-                if ids[-1] == eos_token_id:
-                    mask[-1] = False
-                if training_row := _training_row(ids, mask, config):
-                    yield training_row
-                    yielded += 1
-                    if split is Split.VALIDATION and yielded == plan.validation_rows:
-                        return
+    with ThreadPoolExecutor(max_workers=STORE_READERS, thread_name_prefix="store-reader") as pool:
+        pending = deque(pool.submit(read, shard) for shard in islice(shards, STORE_READERS))
+        while pending:
+            rows = pending.popleft().result()
+            if (shard := next(shards, None)) is not None:
+                pending.append(pool.submit(read, shard))
+            for row in rows:
+                yield row
+                yielded += 1
+                if split is Split.VALIDATION and yielded == plan.validation_rows:
+                    for future in pending:
+                        future.cancel()
+                    return
 
 
 def inspect_mix(root: StoragePath) -> tuple[list[StoragePath], list[StoragePath]]:

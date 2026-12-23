@@ -107,6 +107,24 @@ def _mochi_live_smoke(prefix: str) -> tuple[OfflineDSpark, None]:
     return recipe, None
 
 
+def _mochi_live_4b(prefix: str) -> tuple[OfflineDSpark, None]:
+    """A 4B-token run of a 5-layer, 3x-FFN draft against a four-node EP16 teacher."""
+
+    recipe = _on_live_mochi(
+        stores=TokenizedStores(manifest=_HERO_SFT_STORES, train_tokens=4_000_000_000, validation_rows=1000),
+        teacher_replicas=16,
+        max_steps=100_000,
+        max_sequence_length=32768,
+        max_anchors=12288,
+        draft_layers=5,
+        draft_intermediate_size=18432,
+        markov_rank=1024,
+        seed=47,
+        checkpoint_every_steps=250,
+    )
+    return recipe, None
+
+
 PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
     {
         "mochi-agentic": _mochi_agentic,
@@ -114,5 +132,6 @@ PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
         "mochi-agentic-50m": _mochi_agentic_50m,
         "mochi-agentic-50m-two-layer": _mochi_agentic_50m_two_layer,
         "mochi-live-smoke": _mochi_live_smoke,
+        "mochi-live-4b": _mochi_live_4b,
     }
 )

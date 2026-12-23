@@ -10,6 +10,7 @@ import pytest
 from levanter.models.snowball import GRUG_MOE_ARCHITECTURE
 from levanter.store.cache import consolidate_shard_cache_ledgers, write_levanter_cache
 from levanter.tokenizers import MarinTokenizer, load_tokenizer
+from marin.training.drafting import dspark_data
 from marin.training.drafting.dspark_data import (
     EMBEDDING,
     FINAL_NORM,
@@ -205,6 +206,19 @@ def test_store_data_reads_about_the_requested_number_of_tokens(
 
     assert splits["validation"] == 3
     assert splits["train"] + splits["validation"] <= 50
+
+
+def test_store_data_does_not_depend_on_how_many_shards_are_read_at_once(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig, monkeypatch
+) -> None:
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
+    prepared = {}
+    for readers in (1, 4):
+        monkeypatch.setattr(dspark_data, "STORE_READERS", readers)
+        rows, _ = _prepare(tmp_path / str(readers), teacher, config, manifest, train_tokens=10**9, validation_rows=5)
+        prepared[readers] = [row["input_ids"].tolist() for row in rows]
+
+    assert prepared[1] == prepared[4]
 
 
 def test_store_data_refuses_a_teacher_tokenizer_that_differs_from_the_stores(

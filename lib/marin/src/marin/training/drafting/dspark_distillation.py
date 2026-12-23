@@ -7,10 +7,7 @@ import json
 import logging
 import math
 import os
-import socket
 import subprocess
-import threading
-import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -19,12 +16,9 @@ from tempfile import TemporaryDirectory
 from typing import Literal, Protocol
 
 import numpy as np
-import requests
 import rigging
-from iris.cluster.client.job_info import get_job_info
 from levanter.compat.hf_checkpoints import SAFE_TENSORS_INDEX_NAME
 from rigging.filesystem.storage_path import StoragePath
-from rigging.timing import Duration, ExponentialBackoff
 from safetensors import safe_open
 from transformers.utils import CONFIG_NAME
 
@@ -52,6 +46,7 @@ from marin.training.drafting.dspark_data import (
     draft_decoder_config,
     tensor_files,
 )
+from marin.training.drafting.mooncake_runtime import MOONCAKE_RPC_PORT, mooncake_master, task_address, utilization_log
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +75,6 @@ MOONCAKE_REQUIREMENT = "mooncake-transfer-engine-cuda13==0.3.14"
 HS_CONNECTORS_REQUIREMENT = (
     f"hs-connectors @ git+{SPECULATORS_REPOSITORY}@{SPECULATORS_REVISION}#subdirectory=hs_connectors"
 )
-_MOONCAKE_RPC_PORT = 50051
 _MOONCAKE_METADATA_SERVER = "P2PHANDSHAKE"
 _MOONCAKE_PROTOCOL = "rdma"
 # Full-length sequences each teacher GPU can hold until the trainer reads and deletes them.
@@ -92,17 +86,11 @@ _TEACHER_WRITER_THREADS = 4
 # with two prefetched batches exceeded a GB200 node's 768 GB.
 _LIVE_DATA_WORKERS_PER_RANK = 8
 _LIVE_PREFETCH_FACTOR = 1
-# Samples each trainer rank requests ahead of its dataloader; they wait in the teacher's store rather than trainer
-# memory. With four ranks and the workers' own requests, a 32-GPU teacher sees about four per GPU, the load at which
-# its prefill peaked.
-_LIVE_GENERATION_LOOKAHEAD_PER_RANK = 24
+# Requests kept outstanding per teacher GPU, from the workers and the lookahead together: the load at which a 32-GPU
+# Mochi teacher's prefill peaked. Requested-ahead samples wait in the teacher's store rather than trainer memory.
+_REQUESTS_PER_TEACHER_GPU = 4
 _FILE_DATA_WORKERS_PER_RANK = 2
 _FILE_PREFETCH_FACTOR = 2
-_MOONCAKE_MASTER_TIMEOUT = Duration.from_seconds(60)
-_UTILIZATION_LOG_INTERVAL = Duration.from_seconds(30)
-_VLLM_PROMPT_TOKENS = "vllm:prompt_tokens_total"
-_VLLM_RUNNING = "vllm:num_requests_running"
-_VLLM_WAITING = "vllm:num_requests_waiting"
 _PREPARE_TRAINER_INPUTS = """
 import json
 import sys
@@ -318,6 +306,12 @@ def _staging_bytes(payload: int) -> int:
     return math.ceil(1.25 * payload / 1024**3) * 1024**3
 
 
+def generation_lookahead(recipe: DraftRecipe) -> int:
+    """Return the samples each trainer rank requests ahead, so every teacher GPU has a few requests outstanding."""
+    per_rank = _REQUESTS_PER_TEACHER_GPU * recipe.teacher_replicas // recipe.trainer_ranks
+    return max(0, per_rank - _LIVE_DATA_WORKERS_PER_RANK)
+
+
 def mooncake_extraction_config(recipe: DraftRecipe, master: str) -> tuple[dict, dict]:
     """Return vLLM configs that write each prefill's hidden states to the Mooncake store at ``master``.
 
@@ -407,13 +401,14 @@ class ActivationFiles:
 class MooncakeStore:
     """Hidden states that the teacher writes to a Mooncake store and the trainer deletes after reading.
 
-    ``local_host`` is the trainer's address that the teacher hosts can reach, and ``sample_bytes`` the largest
-    sample a reader stages.
+    ``local_host`` is the trainer's address that the teacher hosts can reach, ``sample_bytes`` the largest
+    sample a reader stages, and ``lookahead`` the samples each trainer rank requests ahead of its dataloader.
     """
 
     master: str
     local_host: str
     sample_bytes: int
+    lookahead: int
 
     def backend(self) -> tuple[str, dict[str, object]]:
         return "mooncake", {
@@ -437,7 +432,7 @@ class MooncakeStore:
         return _LIVE_DATA_WORKERS_PER_RANK, _LIVE_PREFETCH_FACTOR
 
     def generation_lookahead(self) -> int:
-        return _LIVE_GENERATION_LOOKAHEAD_PER_RANK
+        return self.lookahead
 
 
 def validate_draft(checkpoint: Path, recipe: DraftRecipe, expected_mapping: np.ndarray) -> dict:
@@ -845,50 +840,6 @@ def _publish(draft: TrainedDraft, output: str) -> DSparkExport:
     return draft.result
 
 
-def _task_address() -> str:
-    info = get_job_info()
-    if info is None:
-        raise ValueError("Live Mochi training needs an Iris task address that the teacher job can reach")
-    return info.advertise_host
-
-
-def _master_is_listening() -> bool:
-    try:
-        socket.create_connection(("127.0.0.1", _MOONCAKE_RPC_PORT), timeout=1).close()
-    except OSError:
-        return False
-    return True
-
-
-@contextmanager
-def _mooncake_master(python: str) -> Iterator[None]:
-    """Run the Mooncake master from the trainer environment while the context is open."""
-    env = dict(os.environ)
-    # The CUDA 13 Mooncake build loads libcudart.so.13, which the trainer's torch wheels install.
-    cuda_runtime = sorted(Path(python).parents[1].glob("lib/python*/site-packages/nvidia/cu13/lib"))
-    if cuda_runtime:
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(cuda_runtime[0]), env.get("LD_LIBRARY_PATH"))))
-    command = [
-        str(Path(python).with_name("mooncake_master")),
-        f"--rpc_port={_MOONCAKE_RPC_PORT}",
-        "--rpc_thread_num=8",
-        "--enable_disk_eviction=false",
-        "--logtostderr=true",
-    ]
-    with subprocess.Popen(command, env=env) as master:
-        try:
-            ExponentialBackoff(initial=0.25, maximum=2).wait_until_or_raise(
-                lambda: master.poll() is not None or _master_is_listening(),
-                timeout=_MOONCAKE_MASTER_TIMEOUT,
-                error_message="The Mooncake master did not start listening",
-            )
-            if master.poll() is not None:
-                raise RuntimeError(f"The Mooncake master exited with status {master.returncode}")
-            yield
-        finally:
-            master.terminate()
-
-
 def mooncake_teacher_inference(
     base: RemoteInferenceConfig, recipe: DraftRecipe, *, master: str, served_name: str
 ) -> RemoteInferenceConfig:
@@ -911,71 +862,13 @@ def mooncake_teacher_inference(
     return replace(base, model=replace(base.model, api_model=served_name), engine=engine)
 
 
-def _metric_totals(text: str) -> dict[str, float]:
-    """Sum each tracked vLLM metric over its engines and labels in a Prometheus exposition."""
-    totals = dict.fromkeys((_VLLM_PROMPT_TOKENS, _VLLM_RUNNING, _VLLM_WAITING), 0.0)
-    for line in text.splitlines():
-        name, _, value = line.partition(" ")
-        metric = name.split("{", 1)[0]
-        if metric in totals:
-            totals[metric] += float(value.split()[0])
-    return totals
-
-
-def _trainer_gpus() -> str:
-    result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return " ".join(
-        f"{util.strip()}%/{int(memory) / 1024:.0f}GiB"
-        for util, memory in (line.split(",") for line in result.stdout.splitlines())
-    )
-
-
-@contextmanager
-def _utilization_log(metrics_url: str) -> Iterator[None]:
-    """Log trainer GPU use and the teacher's prompt throughput and queue every interval while training runs."""
-
-    stop = threading.Event()
-
-    def run() -> None:
-        previous = None
-        while not stop.wait(_UTILIZATION_LOG_INTERVAL.to_seconds()):
-            try:
-                totals = _metric_totals(requests.get(metrics_url, timeout=10).text)
-                now = time.monotonic()
-                rate = (totals[_VLLM_PROMPT_TOKENS] - previous[1]) / (now - previous[0]) if previous is not None else 0.0
-                previous = (now, totals[_VLLM_PROMPT_TOKENS])
-                logger.info(
-                    "Utilization: trainer GPUs %s; teacher %.0f prompt tokens/s, %d running, %d waiting",
-                    _trainer_gpus(),
-                    rate,
-                    totals[_VLLM_RUNNING],
-                    totals[_VLLM_WAITING],
-                )
-            except Exception:
-                # Monitoring must never stop training; the next interval tries again.
-                logger.exception("Could not sample utilization")
-
-    thread = threading.Thread(target=run, name="dspark-utilization", daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join()
-
-
 @contextmanager
 def _mooncake_teacher_url(python: str, teacher: RemoteInferenceConfig) -> Iterator[str]:
-    with _mooncake_master(python), remote_inference(teacher) as session:
+    with mooncake_master(python), remote_inference(teacher) as session:
         session.wait_until_ready()
         if session.metrics_url is None:
             raise ValueError("The live teacher must expose vLLM metrics")
-        with _utilization_log(session.metrics_url):
+        with utilization_log(session.metrics_url):
             yield session.model.endpoint.base_url
 
 
@@ -999,8 +892,13 @@ def train_live_draft(
 
     require_supported_vllm_release()
     _require_training_rows(split, recipe.trainer_ranks)
-    host = _task_address()
-    store = MooncakeStore(master=f"{host}:{_MOONCAKE_RPC_PORT}", local_host=host, sample_bytes=sequence_bytes(recipe))
+    host = task_address()
+    store = MooncakeStore(
+        master=f"{host}:{MOONCAKE_RPC_PORT}",
+        local_host=host,
+        sample_bytes=sequence_bytes(recipe),
+        lookahead=generation_lookahead(recipe),
+    )
     teacher_path = scratch / "teacher"
     _stage_frozen_weights(StoragePath(teacher), teacher_path)
     served = mooncake_teacher_inference(teacher_inference, recipe, master=store.master, served_name=str(teacher_path))

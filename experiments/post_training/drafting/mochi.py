@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -109,17 +110,9 @@ class Sample(StrEnum):
 
 
 @dataclass(frozen=True)
-class CachedTraining:
-    output: str
-    teacher: str
-    teacher_identity: str
-    prepared: str
-    recipe: DraftRecipe
-    sample: Sample
+class MochiTraining:
+    """Inputs of one Mochi draft-training step, from cached activations or a live teacher."""
 
-
-@dataclass(frozen=True)
-class LiveTraining:
     output: str
     teacher: str
     teacher_identity: str
@@ -170,6 +163,38 @@ def cached_recipe(recipe: DraftRecipe, sample: Sample) -> DraftRecipe:
     return recipe
 
 
+def _training_step(
+    name: str,
+    run: Callable[[MochiTraining], DSparkExport],
+    teacher: ArtifactStep,
+    teacher_subdirectory: str,
+    prepared: ArtifactStep,
+    recipe: DraftRecipe,
+    version: str,
+    sample: Sample,
+) -> ArtifactStep[DSparkExport]:
+    identity = artifact_identity(teacher)
+
+    def config(ctx: StepContext) -> MochiTraining:
+        return MochiTraining(
+            output=ctx.output_path,
+            teacher=str(StoragePath(ctx.artifact_path(teacher)) / teacher_subdirectory),
+            teacher_identity=identity,
+            prepared=ctx.artifact_path(prepared),
+            recipe=recipe,
+            sample=sample,
+        )
+
+    return ArtifactStep(
+        name=name,
+        version=version,
+        artifact_type=DSparkExport,
+        run=run,
+        build_config=config,
+        deps=(teacher, prepared),
+    )
+
+
 def checkpoint_step(
     teacher: ArtifactStep,
     teacher_subdirectory: str,
@@ -180,26 +205,10 @@ def checkpoint_step(
 ) -> ArtifactStep[DSparkExport]:
     """Bind Mochi's cached training phase to the teacher and prepared mix."""
 
-    identity = artifact_identity(teacher)
-    key = activation_cache_key(identity, prepared, recipe, sample)
-
-    def config(ctx: StepContext) -> CachedTraining:
-        return CachedTraining(
-            output=ctx.output_path,
-            teacher=str(StoragePath(ctx.artifact_path(teacher)) / teacher_subdirectory),
-            teacher_identity=identity,
-            prepared=ctx.artifact_path(prepared),
-            recipe=recipe,
-            sample=sample,
-        )
-
-    return ArtifactStep(
-        name="checkpoints/dspark/mochi",
-        version=version,
-        artifact_type=DSparkExport,
-        run=partial(_train_cached, cache_key=key),
-        build_config=config,
-        deps=(teacher, prepared),
+    key = activation_cache_key(artifact_identity(teacher), prepared, recipe, sample)
+    run = partial(_train_cached, cache_key=key)
+    return _training_step(
+        "checkpoints/dspark/mochi", run, teacher, teacher_subdirectory, prepared, recipe, version, sample
     )
 
 
@@ -213,25 +222,8 @@ def live_checkpoint_step(
 ) -> ArtifactStep[DSparkExport]:
     """Bind Mochi training against a live teacher to the teacher and prepared mix."""
 
-    identity = artifact_identity(teacher)
-
-    def config(ctx: StepContext) -> LiveTraining:
-        return LiveTraining(
-            output=ctx.output_path,
-            teacher=str(StoragePath(ctx.artifact_path(teacher)) / teacher_subdirectory),
-            teacher_identity=identity,
-            prepared=ctx.artifact_path(prepared),
-            recipe=recipe,
-            sample=sample,
-        )
-
-    return ArtifactStep(
-        name="checkpoints/dspark/mochi-live",
-        version=version,
-        artifact_type=DSparkExport,
-        run=_train_live,
-        build_config=config,
-        deps=(teacher, prepared),
+    return _training_step(
+        "checkpoints/dspark/mochi-live", _train_live, teacher, teacher_subdirectory, prepared, recipe, version, sample
     )
 
 
@@ -267,7 +259,7 @@ def live_teacher_inference(teacher: str, recipe: DraftRecipe) -> RemoteInference
     )
 
 
-def _train_live(config: LiveTraining) -> DSparkExport:
+def _train_live(config: MochiTraining) -> DSparkExport:
     checkpoint_store = StoragePath(config.output) / RESUME_DIR
     with TemporaryDirectory(prefix="mochi-dspark-live-") as directory:
         scratch = Path(directory)
@@ -301,7 +293,7 @@ def _publish_draft(draft: TrainedDraft, destination: StoragePath) -> str:
     return manifest.identity
 
 
-def _train_cached(config: CachedTraining, *, cache_key: str) -> DSparkExport:
+def _train_cached(config: MochiTraining, *, cache_key: str) -> DSparkExport:
     root = _activation_cache_root(cache_key, config.output)
     cache = read_activation_cache(root, reusable_for=_ACTIVATION_REUSE_WINDOW)
     if cache is None:

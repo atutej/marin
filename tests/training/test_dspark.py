@@ -32,13 +32,14 @@ from marin.training.drafting.dspark_distillation import (
     DraftRecipe,
     MooncakeStore,
     TrainerInputs,
-    _metric_totals,
     _write_config_and_build_command,
     extraction_config,
+    generation_lookahead,
     mooncake_extraction_config,
     sequence_bytes,
     validate_draft,
 )
+from marin.training.drafting.mooncake_runtime import metric_totals
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import Duration
 from safetensors.numpy import save_file
@@ -244,7 +245,7 @@ def test_live_teacher_and_trainer_share_one_mooncake_store(tmp_path: Path, recip
         tmp_path / "data",
         tmp_path,
         tmp_path / "checkpoints",
-        MooncakeStore(master, local_host="10.0.0.1", sample_bytes=3 * 1024**3),
+        MooncakeStore(master, local_host="10.0.0.1", sample_bytes=3 * 1024**3, lookahead=24),
         train_ratio=0.9,
         inputs=TrainerInputs(steps=3, epoch_steps=3, packages={}),
         endpoint="http://teacher:8000/v1",
@@ -271,6 +272,13 @@ def test_live_teacher_and_trainer_share_one_mooncake_store(tmp_path: Path, recip
     assert command[1:3] == ["-m", "speculators.train"]
 
 
+def test_lookahead_keeps_four_requests_per_teacher_gpu(recipe: DraftRecipe) -> None:
+    # Eight data workers per rank already keep one request each outstanding.
+    assert generation_lookahead(replace(recipe, teacher_replicas=32, trainer_ranks=4)) == 24
+    assert generation_lookahead(replace(recipe, teacher_replicas=16, trainer_ranks=4)) == 8
+    assert generation_lookahead(replace(recipe, teacher_replicas=8, trainer_ranks=4)) == 0
+
+
 def test_teacher_metrics_sum_over_engines() -> None:
     exposition = "\n".join(
         [
@@ -283,7 +291,7 @@ def test_teacher_metrics_sum_over_engines() -> None:
         ]
     )
 
-    assert _metric_totals(exposition) == {
+    assert metric_totals(exposition) == {
         "vllm:prompt_tokens_total": 1500.0,
         "vllm:num_requests_running": 3.0,
         "vllm:num_requests_waiting": 2.0,

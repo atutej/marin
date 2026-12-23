@@ -258,10 +258,8 @@ nothing is written to object storage. The teacher job stops when training ends.
 The trainer mirrors checkpoints and resumes as described for
 [Snowball](#submit-the-snowball-iris-job).
 
-The teacher serves the `mochi-sft-step400407` catalog entry with the prefill
-stage's engine settings, and prefills prompts in 8,192-token chunks. Whole
-32K-token steps run out of GPU memory, because the MoE workspace grows with the
-tokens in a step times the expert-parallel size.
+The teacher serves the `mochi-sft-step400407` catalog entry with prefill
+settings.
 
 `mochi-live-smoke` runs three steps on 32K-token sequences from the Mochi SFT run's
 tokenized stores, which CoreWeave jobs can read. It uses a 32-rank teacher (eight

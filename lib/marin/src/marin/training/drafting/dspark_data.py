@@ -537,24 +537,9 @@ def _prepare_shard(
     return asyncio.run(_prepare_shard_async(shard, plan, header, eos_token_id, config, Path(directory), read_rows))
 
 
-def _write_store_dataset(
-    prepared: Path, plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig
-) -> PreparedSplits:
-    """Write the Arrow dataset of tokenized Levanter store shards, one conversation per row.
-
-    The stores keep only ``input_ids``, so the assistant mask is recovered from the token IDs. Tokenization
-    appends an EOS after the last turn. Generation stops at the turn's closing token and never reaches it,
-    so it stays in the input but is not supervised.
-
-    A conversation belongs to the holdout when the hash of its prompt, the tokens before its first assistant
-    header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
-    in shard order and training takes none, so the two splits never share a prompt.
-
-    Each shard is read once, in its own process, and its rows keep their shard and row order, so the output
-    does not depend on how many shards are prepared at once.
-    """
-    directory = prepared.parent / "shards"
-    directory.mkdir()
+def _prepare_shards(
+    plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig, directory: Path
+) -> list[_PreparedShard]:
     prepare = partial(
         _prepare_shard,
         plan=plan,
@@ -571,16 +556,19 @@ def _write_store_dataset(
         initializer=set_jagged_array_read_cache_bytes,
         initargs=(STORE_WORKER_CACHE_BYTES,),
     ) as pool:
-        shards = list(pool.map(prepare, plan.shards))
+        return list(pool.map(prepare, plan.shards))
 
+
+def _store_splits(shards: list[_PreparedShard], validation_rows: int) -> tuple[datasets.Dataset, datasets.Dataset]:
+    """Join the shards' rows in shard order into the training split and the first ``validation_rows`` held out."""
     held_out = sum(shard.holdout_rows for shard in shards)
-    if held_out < plan.validation_rows:
-        raise ValueError(f"Found {held_out} validation conversations, expected {plan.validation_rows}")
+    if held_out < validation_rows:
+        raise ValueError(f"Found {held_out} validation conversations, expected {validation_rows}")
     if not any(shard.train_rows for shard in shards):
         raise ValueError("Each split needs at least one usable row")
     validation = datasets.concatenate_datasets(
         [datasets.Dataset.from_file(shard.holdout) for shard in shards if shard.holdout_rows]
-    ).select(range(plan.validation_rows))
+    ).select(range(validation_rows))
     validation_digests = {_row_digest(np.asarray(ids)) for ids in validation["input_ids"]}
     for shard in shards:
         for offset in range(0, len(shard.train_digests), ROW_DIGEST_BYTES):
@@ -590,15 +578,40 @@ def _write_store_dataset(
         [datasets.Dataset.from_file(shard.train) for shard in shards if shard.train_rows]
     )
     assert isinstance(train, datasets.Dataset) and isinstance(validation, datasets.Dataset)
+    return train, validation
+
+
+def _token_frequencies(shards: list[_PreparedShard], vocab_size: int) -> dict[int, int]:
+    frequencies = np.zeros(vocab_size, dtype=np.int64)
+    for shard in shards:
+        frequencies += np.load(shard.frequencies)
+    return {int(token): int(frequencies[token]) for token in np.flatnonzero(frequencies)}
+
+
+def _write_store_dataset(
+    prepared: Path, plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig
+) -> PreparedSplits:
+    """Write the Arrow dataset of tokenized Levanter store shards, one conversation per row.
+
+    The stores keep only ``input_ids``, so the assistant mask is recovered from the token IDs. Tokenization
+    appends an EOS after the last turn. Generation stops at the turn's closing token and never reaches it,
+    so it stays in the input but is not supervised.
+
+    A conversation belongs to the holdout when the hash of its prompt, the tokens before its first assistant
+    header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
+    in shard order and training takes none, so the two splits never share a prompt.
+
+    Rows keep their shard and row order, so the output does not depend on how many shards are prepared at once.
+    """
+    directory = prepared.parent / "shards"
+    directory.mkdir()
+    shards = _prepare_shards(plan, header, eos_token_id, config, directory)
+    train, validation = _store_splits(shards, plan.validation_rows)
     # Speculators compares the reloaded input IDs directly with teacher tensors.
     dataset = datasets.concatenate_datasets([train, validation]).with_format("torch")
     dataset.save_to_disk(str(prepared / ARROW_DATASET_DIR), num_proc=min(STORE_WORKERS, len(dataset)))
-
-    frequencies = np.zeros(config.shape.vocab_size, dtype=np.int64)
-    for shard in shards:
-        frequencies += np.load(shard.frequencies)
-    counts = {int(token): int(frequencies[token]) for token in np.flatnonzero(frequencies)}
-    (prepared / TOKEN_FREQUENCIES_FILE).write_text(json.dumps(counts, sort_keys=True) + "\n")
+    frequencies = _token_frequencies(shards, config.shape.vocab_size)
+    (prepared / TOKEN_FREQUENCIES_FILE).write_text(json.dumps(frequencies, sort_keys=True) + "\n")
     shutil.rmtree(directory)
     return PreparedSplits.from_counts(len(train), len(validation))
 

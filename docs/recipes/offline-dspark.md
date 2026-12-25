@@ -276,6 +276,30 @@ uv run iris --cluster=marin job run --no-wait \
   -- python -m experiments.post_training.drafting.dspark_sft --preset mochi-live-smoke --stage train
 ```
 
+### Train on several nodes
+
+Set `trainer_ranks` to a multiple of four to train on `trainer_ranks / 4` GB200x4
+nodes, and `teacher_jobs` to serve that many copies of the teacher. One EP16
+teacher (`teacher_replicas: 16`) keeps about two trainer nodes busy, so use one
+teacher job for every two trainer nodes. Submit one task per trainer node with
+`--replicas` set to the `trainer_nodes` that preflight reports, and allow
+retries so a preempted node restarts the job from its last checkpoint:
+
+```bash
+uv run iris --cluster=marin job run --no-wait \
+  --job-name mochi-dspark-live --target-cluster cw-us-east-08a --region us-east-08a \
+  --enable-extra-resources --replicas 4 --gpu GB200x4 --egress-policy egress_policy_cluster \
+  --cpu 48 --memory 880GB --disk 512GB --timeout 0 --max-retries 3 \
+  --sync-package marin-core --extra cpu --extra dedup -e TMPDIR /cache -e MARIN_PREFIX "$MARIN_PREFIX" \
+  -- python -m experiments.post_training.drafting.dspark_sft --config "$RECIPE" --stage train
+```
+
+Task 0 leads: it runs the pipeline step, the Mooncake master and the teacher
+jobs, and it alone mirrors checkpoints. The other tasks restore the mirrored
+checkpoint, join its `torchrun` rendezvous, and train against the teacher
+assigned to them. Each extra trainer node multiplies the global batch, so
+scale `learning_rate` with it.
+
 ## Serve a Mochi draft
 
 Serving Mochi drafts requires ShortConv state to survive rejected proposals.

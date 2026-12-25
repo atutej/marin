@@ -23,6 +23,7 @@ from marin.training.drafting.dspark_data import (
     store_cache_paths,
 )
 from marin.training.drafting.dspark_distillation import DSparkExport, require_supported_vllm_release, train_and_export
+from marin.training.drafting.trainer_gang import trainer_node_count, trainer_task
 from rigging.filesystem.cluster_config import marin_prefix
 from rigging.filesystem.cross_region import is_cross_region_url
 from rigging.filesystem.s3_compat import configure_coreweave_s3
@@ -184,8 +185,9 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
     if recipe.hidden_states is HiddenStateSource.CACHED_ACTIVATIONS:
         resources["prefill_gpus"] = settings.teacher_replicas
     elif recipe.teacher.family is TeacherFamily.MOCHI:
-        # The training task launches the teacher as its own Iris job.
+        # The training task launches each teacher as its own Iris job.
         resources["teacher_job_gpus"] = settings.teacher_replicas
+        resources["teacher_jobs"] = settings.teacher_jobs
     else:
         resources["gpus"] += settings.teacher_replicas
     return {
@@ -194,6 +196,7 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
         **data_report,
         **resources,
         "trainer_ranks": settings.trainer_ranks,
+        "trainer_nodes": trainer_node_count(settings.trainer_ranks),
     }
 
 
@@ -244,6 +247,17 @@ def main(
     recipe, mix = _resolve_recipe(config, preset, prefix)
     if requires_iris:
         _validate_training_locations(recipe, prefix)
+    if (
+        stage == "train"
+        and recipe.teacher.family is TeacherFamily.MOCHI
+        and recipe.hidden_states is HiddenStateSource.LIVE_TEACHER
+        and trainer_task().task_index > 0
+    ):
+        # A follower node joins the leader's trainer instead of running the pipeline step.
+        mochi.follow_live_training(
+            mochi.cached_recipe(recipe.training_recipe(), recipe.mochi_sample), recipe.mochi_sample
+        )
+        return
     teacher = _teacher_artifact(recipe.teacher)
     prepared, draft = artifacts(recipe, teacher=teacher, mix=mix)
     if stage == "preflight":

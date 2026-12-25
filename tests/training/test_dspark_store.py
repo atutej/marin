@@ -208,15 +208,18 @@ def test_store_data_reads_about_the_requested_number_of_tokens(
     assert splits["train"] + splits["validation"] <= 50
 
 
-def test_store_data_does_not_depend_on_how_many_shards_are_read_at_once(
+def test_store_data_does_not_depend_on_how_shards_are_split_into_reads(
     tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig, monkeypatch
 ) -> None:
     manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
     prepared = {}
-    for readers in (1, 4):
-        monkeypatch.setattr(dspark_data, "STORE_READERS", readers)
-        rows, _ = _prepare(tmp_path / str(readers), teacher, config, manifest, train_tokens=10**9, validation_rows=5)
-        prepared[readers] = [row["input_ids"].tolist() for row in rows]
+    for workers, read_rows in ((1, 256), (4, 7)):
+        monkeypatch.setattr(dspark_data, "STORE_WORKERS", workers)
+        monkeypatch.setattr(dspark_data, "STORE_READ_ROWS", read_rows)
+        output = tmp_path / str(workers)
+        rows, splits = _prepare(output, teacher, config, manifest, train_tokens=10**9, validation_rows=5)
+        frequencies = (output / "output" / "prepared" / "token_frequencies.json").read_text()
+        prepared[workers] = ([row["input_ids"].tolist() for row in rows], splits, frequencies)
 
     assert prepared[1] == prepared[4]
 

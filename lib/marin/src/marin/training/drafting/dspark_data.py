@@ -3,17 +3,20 @@
 
 """Prepare assistant-masked conversations and inspect a frozen Grug teacher."""
 
+import asyncio
 import hashlib
 import json
 import math
+import shutil
 import struct
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from functools import partial
 from itertools import batched, islice
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -22,10 +25,12 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from datasets.arrow_writer import ArrowWriter
 from levanter.compat.hf_checkpoints import SAFE_TENSORS_INDEX_NAME, SAFE_TENSORS_MODEL
 from levanter.data.text.formats import ChatProcessor
 from levanter.models.snowball import GRUG_MOE_ARCHITECTURE, GRUG_MOE_MODEL_TYPE
 from levanter.store.cache import CacheLedger
+from levanter.store.jagged_array import set_jagged_array_read_cache_bytes
 from levanter.store.tree_store import TreeStore
 from levanter.tokenizers import MarinTokenizer, load_tokenizer
 from openai_harmony import Message
@@ -42,9 +47,13 @@ DRAFT_LAYER_TYPE = "qwen3"
 TOKEN_FREQUENCIES_FILE = "token_frequencies.json"
 SPLITS_FILE = "splits.json"
 STORE_EXEMPLAR = {"input_ids": np.zeros(0, dtype=np.int32)}
-STORE_READ_ROWS = 64
-# Store shards read at once; each read mostly waits on object storage.
-STORE_READERS = 16
+# Rows requested from a store at once; TensorStore issues their reads concurrently.
+STORE_READ_ROWS = 128
+STORE_PREFETCH_BATCHES = 2
+# Store shards prepared at once, each in its own process with its own TensorStore read cache.
+STORE_WORKERS = 16
+STORE_WORKER_CACHE_BYTES = 256 * 1024**2
+ROW_DIGEST_BYTES = 16
 HOLDOUT_OVERSAMPLE = 2
 PROMPT_HASH_BYTES = 8
 TRAIN_SPLIT = "train"
@@ -268,14 +277,34 @@ def _chat_rows(files: list[StoragePath]) -> Iterator[dict]:
                     yield row
 
 
-def _training_row(input_ids: np.ndarray, mask: np.ndarray, config: DraftDataConfig) -> tuple[bytes, dict] | None:
-    """Clip one rendered conversation and return its serialized token sequence and training row."""
+ROW_FEATURES = datasets.Features(
+    {
+        "input_ids": datasets.Sequence(datasets.Value("int32")),
+        "loss_mask": datasets.Sequence(datasets.Value("bool")),
+        "seq_len": datasets.Value("int32"),
+    }
+)
+
+
+def _clipped_row(
+    input_ids: np.ndarray, mask: np.ndarray, config: DraftDataConfig
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Clip one rendered conversation and its mask, or return None when nothing after the first token is supervised."""
     ids = input_ids[: config.max_sequence_length]
     mask = mask[: config.max_sequence_length].astype(bool)
     if not mask[1:].any():
         return None
     if ids.min() < 0 or ids.max() >= config.shape.vocab_size:
         raise ValueError("Rendered token ID is outside the teacher vocabulary")
+    return ids, mask
+
+
+def _training_row(input_ids: np.ndarray, mask: np.ndarray, config: DraftDataConfig) -> tuple[bytes, dict] | None:
+    """Clip one rendered conversation and return its serialized token sequence and training row."""
+    clipped = _clipped_row(input_ids, mask, config)
+    if clipped is None:
+        return None
+    ids, mask = clipped
     key = ids.astype("<i4", copy=False).tobytes()
     return key, {"input_ids": ids.tolist(), "loss_mask": mask.tolist(), "seq_len": len(ids)}
 
@@ -407,45 +436,162 @@ def _prompt_fraction(prompt: np.ndarray) -> float:
     return int.from_bytes(digest, "little") / 2 ** (8 * PROMPT_HASH_BYTES)
 
 
-def _shard_rows(
+@dataclass(frozen=True)
+class _PreparedShard:
+    """One store shard's training rows and held-out rows, each an Arrow file in row order."""
+
+    train: str
+    holdout: str
+    train_rows: int
+    holdout_rows: int
+    train_digests: bytes
+    frequencies: str
+
+
+def _row_digest(ids: np.ndarray) -> bytes:
+    return hashlib.blake2b(ids.astype("<i4", copy=False).tobytes(), digest_size=ROW_DIGEST_BYTES).digest()
+
+
+def _row_table(rows: list[tuple[np.ndarray, np.ndarray]]) -> pa.Table:
+    lengths = np.fromiter((len(ids) for ids, _ in rows), dtype=np.int32, count=len(rows))
+    offsets = pa.array(np.concatenate(([0], np.cumsum(lengths))).astype(np.int32))
+    ids = np.concatenate([ids for ids, _ in rows]).astype(np.int32, copy=False)
+    mask = np.concatenate([mask for _, mask in rows])
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids)),
+            "loss_mask": pa.ListArray.from_arrays(offsets, pa.array(mask)),
+            "seq_len": pa.array(lengths),
+        }
+    )
+
+
+async def _prepare_shard_async(
     shard: StoreShard,
     plan: StorePlan,
     header: tuple[int, ...],
     eos_token_id: int,
     config: DraftDataConfig,
-    split: Split,
-) -> list[tuple[bytes, dict]]:
-    """Return one shard's training rows for ``split``, in row order."""
-    rows = []
-    store = TreeStore.open(STORE_EXEMPLAR, shard.path, mode="r", cache_metadata=True)
-    for start in range(0, shard.rows, STORE_READ_ROWS):
-        indices = [
-            index
-            for index in range(start, min(start + STORE_READ_ROWS, shard.rows))
-            if _sampled(index, plan.keep_fraction)
-        ]
-        if not indices:
-            continue
-        for row in store.get_batch_sync(indices):
+    directory: Path,
+    read_rows: int,
+) -> _PreparedShard:
+    store = await TreeStore.open_async(STORE_EXEMPLAR, shard.path, mode="r", cache_metadata=True)
+    sampled = [index for index in range(shard.rows) if _sampled(index, plan.keep_fraction)]
+    batches = batched(sampled, read_rows)
+    pending = deque(asyncio.ensure_future(store.get_batch(batch)) for batch in islice(batches, STORE_PREFETCH_BATCHES))
+    name = hashlib.sha256(shard.path.encode()).hexdigest()[:16]
+    paths = {split: directory / f"{name}-{split}.arrow" for split in Split}
+    writers = {split: ArrowWriter(features=ROW_FEATURES, path=str(paths[split])) for split in Split}
+    counts = dict.fromkeys(Split, 0)
+    frequencies = np.zeros(config.shape.vocab_size, dtype=np.int64)
+    digests = bytearray()
+    while pending:
+        stored = await pending.popleft()
+        if (batch := next(batches, None)) is not None:
+            pending.append(asyncio.ensure_future(store.get_batch(batch)))
+        kept: dict[Split, list[tuple[np.ndarray, np.ndarray]]] = {split: [] for split in Split}
+        for row in stored:
             ids = np.asarray(row["input_ids"], dtype=np.int32)
             headers = _header_positions(ids, header)
             if not len(headers):
                 continue
             held_out = _prompt_fraction(ids[: headers[0]]) < plan.holdout_fraction
-            if held_out != (split is Split.VALIDATION):
-                continue
             mask = assistant_mask(ids, header)
             if ids[-1] == eos_token_id:
                 mask[-1] = False
-            if training_row := _training_row(ids, mask, config):
-                rows.append(training_row)
-    return rows
+            if (clipped := _clipped_row(ids, mask, config)) is not None:
+                kept[Split.VALIDATION if held_out else Split.TRAIN].append(clipped)
+        if train := kept[Split.TRAIN]:
+            frequencies += np.bincount(
+                np.concatenate([ids[mask] for ids, mask in train]), minlength=config.shape.vocab_size
+            )
+            digests += b"".join(_row_digest(ids) for ids, _ in train)
+        for split, rows in kept.items():
+            if rows:
+                writers[split].write_table(_row_table(rows))
+                counts[split] += len(rows)
+    for writer in writers.values():
+        writer.finalize()
+    frequency_path = directory / f"{name}-frequencies.npy"
+    np.save(frequency_path, frequencies)
+    return _PreparedShard(
+        train=str(paths[Split.TRAIN]),
+        holdout=str(paths[Split.VALIDATION]),
+        train_rows=counts[Split.TRAIN],
+        holdout_rows=counts[Split.VALIDATION],
+        train_digests=bytes(digests),
+        frequencies=str(frequency_path),
+    )
 
 
-def _store_rows(
-    plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig, split: Split
-) -> Iterator[tuple[bytes, dict]]:
-    """Yield the training rows of one split from tokenized Levanter store shards, one conversation per row.
+def _prepare_shard(
+    shard: StoreShard,
+    *,
+    plan: StorePlan,
+    header: tuple[int, ...],
+    eos_token_id: int,
+    config: DraftDataConfig,
+    directory: str,
+    read_rows: int,
+) -> _PreparedShard:
+    return asyncio.run(_prepare_shard_async(shard, plan, header, eos_token_id, config, Path(directory), read_rows))
+
+
+def _prepare_shards(
+    plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig, directory: Path
+) -> list[_PreparedShard]:
+    prepare = partial(
+        _prepare_shard,
+        plan=plan,
+        header=header,
+        eos_token_id=eos_token_id,
+        config=config,
+        directory=str(directory),
+        read_rows=STORE_READ_ROWS,
+    )
+    # Spawned workers start without the parent's TensorStore and object-storage clients.
+    with ProcessPoolExecutor(
+        max_workers=STORE_WORKERS,
+        mp_context=get_context("spawn"),
+        initializer=set_jagged_array_read_cache_bytes,
+        initargs=(STORE_WORKER_CACHE_BYTES,),
+    ) as pool:
+        return list(pool.map(prepare, plan.shards))
+
+
+def _store_splits(shards: list[_PreparedShard], validation_rows: int) -> tuple[datasets.Dataset, datasets.Dataset]:
+    """Join the shards' rows in shard order into the training split and the first ``validation_rows`` held out."""
+    held_out = sum(shard.holdout_rows for shard in shards)
+    if held_out < validation_rows:
+        raise ValueError(f"Found {held_out} validation conversations, expected {validation_rows}")
+    if not any(shard.train_rows for shard in shards):
+        raise ValueError("Each split needs at least one usable row")
+    validation = datasets.concatenate_datasets(
+        [datasets.Dataset.from_file(shard.holdout) for shard in shards if shard.holdout_rows]
+    ).select(range(validation_rows))
+    validation_digests = {_row_digest(np.asarray(ids)) for ids in validation["input_ids"]}
+    for shard in shards:
+        for offset in range(0, len(shard.train_digests), ROW_DIGEST_BYTES):
+            if shard.train_digests[offset : offset + ROW_DIGEST_BYTES] in validation_digests:
+                raise ValueError("A rendered training sequence also appears in validation")
+    train = datasets.concatenate_datasets(
+        [datasets.Dataset.from_file(shard.train) for shard in shards if shard.train_rows]
+    )
+    assert isinstance(train, datasets.Dataset) and isinstance(validation, datasets.Dataset)
+    return train, validation
+
+
+def _token_frequencies(shards: list[_PreparedShard], vocab_size: int) -> dict[int, int]:
+    frequencies = np.zeros(vocab_size, dtype=np.int64)
+    for shard in shards:
+        frequencies += np.load(shard.frequencies)
+    return {int(token): int(frequencies[token]) for token in np.flatnonzero(frequencies)}
+
+
+def _write_store_dataset(
+    prepared: Path, plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig
+) -> PreparedSplits:
+    """Write the Arrow dataset of tokenized Levanter store shards, one conversation per row.
 
     The stores keep only ``input_ids``, so the assistant mask is recovered from the token IDs. Tokenization
     appends an EOS after the last turn. Generation stops at the turn's closing token and never reaches it,
@@ -453,26 +599,21 @@ def _store_rows(
 
     A conversation belongs to the holdout when the hash of its prompt, the tokens before its first assistant
     header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
-    and training takes none, so the two splits never share a prompt.
+    in shard order and training takes none, so the two splits never share a prompt.
 
-    Rows are yielded in shard order, so the output does not depend on how many shards are read at once.
+    Rows keep their shard and row order, so the output does not depend on how many shards are prepared at once.
     """
-    read = partial(_shard_rows, plan=plan, header=header, eos_token_id=eos_token_id, config=config, split=split)
-    shards = iter(plan.shards)
-    yielded = 0
-    with ThreadPoolExecutor(max_workers=STORE_READERS, thread_name_prefix="store-reader") as pool:
-        pending = deque(pool.submit(read, shard) for shard in islice(shards, STORE_READERS))
-        while pending:
-            rows = pending.popleft().result()
-            if (shard := next(shards, None)) is not None:
-                pending.append(pool.submit(read, shard))
-            for row in rows:
-                yield row
-                yielded += 1
-                if split is Split.VALIDATION and yielded == plan.validation_rows:
-                    for future in pending:
-                        future.cancel()
-                    return
+    directory = prepared.parent / "shards"
+    directory.mkdir()
+    shards = _prepare_shards(plan, header, eos_token_id, config, directory)
+    train, validation = _store_splits(shards, plan.validation_rows)
+    # Speculators compares the reloaded input IDs directly with teacher tensors.
+    dataset = datasets.concatenate_datasets([train, validation]).with_format("torch")
+    dataset.save_to_disk(str(prepared / ARROW_DATASET_DIR), num_proc=min(STORE_WORKERS, len(dataset)))
+    frequencies = _token_frequencies(shards, config.shape.vocab_size)
+    (prepared / TOKEN_FREQUENCIES_FILE).write_text(json.dumps(frequencies, sort_keys=True) + "\n")
+    shutil.rmtree(directory)
+    return PreparedSplits.from_counts(len(train), len(validation))
 
 
 def inspect_mix(root: StoragePath) -> tuple[list[StoragePath], list[StoragePath]]:
@@ -504,15 +645,8 @@ def _write_masked_dataset(prepared: Path, train_rows: RowSource, validation_rows
             frequencies.update(supervised_token_ids(row["input_ids"], row["loss_mask"]))
             yield row
 
-    features = datasets.Features(
-        {
-            "input_ids": datasets.Sequence(datasets.Value("int32")),
-            "loss_mask": datasets.Sequence(datasets.Value("bool")),
-            "seq_len": datasets.Value("int32"),
-        }
-    )
-    val = datasets.Dataset.from_generator(generate_validation, features=features, cache_dir=str(prepared.parent))
-    train = datasets.Dataset.from_generator(generate_train, features=features, cache_dir=str(prepared.parent))
+    val = datasets.Dataset.from_generator(generate_validation, features=ROW_FEATURES, cache_dir=str(prepared.parent))
+    train = datasets.Dataset.from_generator(generate_train, features=ROW_FEATURES, cache_dir=str(prepared.parent))
     if not len(train) or not len(val):
         raise ValueError("Each split needs at least one usable row")
     # Speculators compares the reloaded input IDs directly with teacher tensors.
@@ -587,14 +721,4 @@ def prepare_store_data(
     if eos_token_id is None:
         raise ValueError("The tokenizer needs an EOS token")
 
-    def write(prepared: Path) -> PreparedSplits:
-        splits = _write_masked_dataset(
-            prepared,
-            lambda: _store_rows(plan, header, eos_token_id, config, Split.TRAIN),
-            lambda: _store_rows(plan, header, eos_token_id, config, Split.VALIDATION),
-        )
-        if splits.validation != plan.validation_rows:
-            raise ValueError(f"Found {splits.validation} validation conversations, expected {plan.validation_rows}")
-        return splits
-
-    _publish_prepared(output, write)
+    _publish_prepared(output, lambda prepared: _write_store_dataset(prepared, plan, header, eos_token_id, config))

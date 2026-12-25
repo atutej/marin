@@ -23,7 +23,7 @@ from marin.training.drafting.dspark_data import (
     store_cache_paths,
 )
 from marin.training.drafting.dspark_distillation import DSparkExport, require_supported_vllm_release, train_and_export
-from marin.training.drafting.trainer_gang import current_task, trainer_node_count
+from marin.training.drafting.trainer_gang import trainer_node_count, trainer_task
 from rigging.filesystem.cluster_config import marin_prefix
 from rigging.filesystem.cross_region import is_cross_region_url
 from rigging.filesystem.s3_compat import configure_coreweave_s3
@@ -251,7 +251,7 @@ def main(
         stage == "train"
         and recipe.teacher.family is TeacherFamily.MOCHI
         and recipe.hidden_states is HiddenStateSource.LIVE_TEACHER
-        and current_task()[0] > 0
+        and trainer_task().task_index > 0
     ):
         # A follower node joins the leader's trainer instead of running the pipeline step.
         mochi.follow_live_training(

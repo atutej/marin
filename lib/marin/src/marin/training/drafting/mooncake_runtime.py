@@ -14,8 +14,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import requests
-from iris.cluster.client.job_info import get_job_info
 from rigging.timing import Duration, ExponentialBackoff
+
+from marin.training.drafting.trainer_gang import trainer_task
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +29,7 @@ _VLLM_WAITING = "vllm:num_requests_waiting"
 
 
 def task_address() -> str:
-    info = get_job_info()
-    if info is None:
-        raise ValueError("Live Mochi training needs an Iris task address that the teacher job can reach")
-    return info.advertise_host
+    return trainer_task().advertise_host
 
 
 def _master_is_listening() -> bool:

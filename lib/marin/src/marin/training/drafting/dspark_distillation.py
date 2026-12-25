@@ -72,6 +72,8 @@ KEPT_LOCAL_CHECKPOINTS = 3
 DEFAULT_DRAFT_SEED = 42
 DEFAULT_CHECKPOINT_EVERY_STEPS = 1000
 DEFAULT_LEARNING_RATE = 3e-4
+# The trainer writes its step checkpoints under this subdirectory of its scratch directory.
+_CHECKPOINTS_DIR = "checkpoints"
 _EPOCHS = 1
 _MARKOV_HEAD = "vanilla"
 _LOSS_IMPLEMENTATION = "eager"
@@ -735,7 +737,7 @@ def _train(
     """
     env = {**_speculators_environment(devices), **hidden_states.environment()}
     data = scratch / "data"
-    training = scratch / "checkpoints"
+    training = scratch / _CHECKPOINTS_DIR
     decoder = draft_decoder_config(
         json.loads((teacher_path / CONFIG_NAME).read_text()),
         recipe.data,
@@ -798,7 +800,7 @@ def _fit(
         node=node,
     )
     return _prepare_checkpoint(
-        training=scratch / "checkpoints",
+        training=scratch / _CHECKPOINTS_DIR,
         teacher_identity=teacher_identity,
         recipe=recipe,
         expected_steps=inputs.steps,

@@ -52,17 +52,12 @@ def trainer_node_count(trainer_ranks: int) -> int:
     return trainer_ranks // TRAINER_GPUS_PER_NODE
 
 
-def _job_info() -> JobInfo:
+def trainer_task() -> JobInfo:
+    """Return this Iris task's index, its job's task count and its reachable address."""
     info = get_job_info()
     if info is None:
-        raise ValueError("A multi-node trainer must run as an Iris job")
+        raise ValueError("Live-teacher DSpark training must run as an Iris job")
     return info
-
-
-def current_task() -> tuple[int, int, str]:
-    """Return this Iris task's index, the job's task count and this task's reachable address."""
-    info = _job_info()
-    return info.task_index, info.num_tasks, info.advertise_host
 
 
 def _attempt_name(name: str, attempt: int) -> str:
@@ -70,7 +65,7 @@ def _attempt_name(name: str, attempt: int) -> str:
 
 
 def _leader_attempt() -> int:
-    return iris_ctx().client.task_status(_job_info().job_id.task(0)).current_attempt_number
+    return iris_ctx().client.task_status(trainer_task().job_id.task(0)).current_attempt_number
 
 
 @contextmanager
@@ -80,7 +75,7 @@ def published(name: str, address: str, metadata: dict[str, str]) -> Iterator[Non
     The name carries the leader's attempt number, so after the leader is retried the other tasks
     never pick up what a dead attempt published.
     """
-    attempt_name = _attempt_name(name, _job_info().attempt_id)
+    attempt_name = _attempt_name(name, trainer_task().attempt_id)
     with iris_ctx().registry.registered(attempt_name, address, metadata):
         logger.info("Published %s at %s", attempt_name, address)
         yield

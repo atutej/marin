@@ -67,9 +67,9 @@ from marin.training.drafting.trainer_gang import (
     INPUTS_ENDPOINT,
     ONE_NODE,
     TrainerNode,
-    current_task,
     published,
     trainer_node_count,
+    trainer_task,
     wait_for_published,
 )
 from rigging.filesystem.buckets import filesystem_for
@@ -276,18 +276,19 @@ def _train_live(config: MochiTraining) -> DSparkExport:
     with ExitStack() as stack:
         node = ONE_NODE
         if nodes > 1:
-            index, tasks, host = current_task()
-            if (index, tasks) != (0, nodes):
-                raise ValueError(f"The trainer leader must be task 0 of {nodes}, got task {index} of {tasks}")
-            node = TrainerNode(rank=0, count=nodes, leader_host=host)
+            task = trainer_task()
+            if (task.task_index, task.num_tasks) != (0, nodes):
+                raise ValueError(
+                    f"The trainer leader must be task 0 of {nodes}, got {task.task_index} of {task.num_tasks}"
+                )
+            node = TrainerNode(rank=0, count=nodes, leader_host=task.advertise_host)
             inputs = {
-                "host": host,
                 "prepared": config.prepared,
                 "teacher": config.teacher,
                 "teacher_identity": config.teacher_identity,
                 "checkpoint_store": str(checkpoint_store),
             }
-            stack.enter_context(published(INPUTS_ENDPOINT, host, inputs))
+            stack.enter_context(published(INPUTS_ENDPOINT, task.advertise_host, inputs))
         scratch = Path(stack.enter_context(TemporaryDirectory(prefix="mochi-dspark-live-")))
         _, split = _stage_data(config.prepared, scratch, config.sample)
         draft = train_live_draft(
@@ -311,12 +312,14 @@ def follow_live_training(recipe: DraftRecipe, sample: Sample) -> None:
     """Run a follower node of a multi-node live-teacher trainer, with the inputs its leader publishes."""
     # The step runner configures logging on the leader; a follower runs outside it.
     configure_logging()
-    index, tasks, _ = current_task()
+    task = trainer_task()
     nodes = trainer_node_count(recipe.trainer_ranks)
-    if tasks != nodes or index == 0:
-        raise ValueError(f"A follower must be task 1 to {nodes - 1} of {nodes}, got task {index} of {tasks}")
-    _, inputs = wait_for_published(INPUTS_ENDPOINT)
-    node = TrainerNode(rank=index, count=nodes, leader_host=inputs["host"])
+    if task.num_tasks != nodes or task.task_index == 0:
+        raise ValueError(
+            f"A follower must be task 1 to {nodes - 1} of {nodes}, got {task.task_index} of {task.num_tasks}"
+        )
+    leader_host, inputs = wait_for_published(INPUTS_ENDPOINT)
+    node = TrainerNode(rank=task.task_index, count=nodes, leader_host=leader_host)
     with TemporaryDirectory(prefix="mochi-dspark-live-") as directory:
         scratch = Path(directory)
         _, split = _stage_data(inputs["prepared"], scratch, sample)

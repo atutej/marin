@@ -1,6 +1,7 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from levanter.models.snowball import GRUG_MOE_ARCHITECTURE
 from levanter.store.cache import consolidate_shard_cache_ledgers, write_levanter_cache
 from levanter.tokenizers import MarinTokenizer, load_tokenizer
+from marin.execution.fingerprint import canonical_json
 from marin.training.drafting import dspark_data
 from marin.training.drafting.dspark_data import (
     EMBEDDING,
@@ -234,3 +236,28 @@ def test_store_data_refuses_a_teacher_tokenizer_that_differs_from_the_stores(
 
     with pytest.raises(ValueError, match="tokenizer"):
         _prepare(tmp_path, teacher, config, manifest, train_tokens=10**9, validation_rows=5)
+
+
+def test_store_data_refuses_a_manifest_that_no_longer_matches_its_pinned_hash(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig
+) -> None:
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
+    pinned = hashlib.sha256(Path(manifest).read_bytes()).hexdigest()
+    records = json.loads(Path(manifest).read_text())
+    records["stores"].pop("beta")
+    Path(manifest).write_text(json.dumps(records))
+
+    with pytest.raises(ValueError, match="manifest"):
+        prepare_store_data(
+            output=str(tmp_path / "output"),
+            teacher=str(teacher),
+            teacher_subdirectory="",
+            stores=TokenizedStores(manifest, train_tokens=10**9, validation_rows=5, manifest_sha256=pinned),
+            config=config,
+        )
+
+
+def test_unpinned_stores_keep_the_identity_they_had_before_the_hash_field() -> None:
+    stores = TokenizedStores("manifest.json", train_tokens=10, validation_rows=5)
+
+    assert json.loads(canonical_json(stores)) == {"manifest": "manifest.json", "train_tokens": 10, "validation_rows": 5}

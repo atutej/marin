@@ -12,7 +12,7 @@ import struct
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from functools import partial
 from itertools import batched, islice
@@ -373,11 +373,15 @@ class TokenizedStores:
     ``tokenizer``. ``train_tokens`` is the number of stored tokens to read, before clipping, spread over the
     stores in proportion to their size. ``validation_rows`` conversations whose prompts hash into the holdout
     form the validation split; no training conversation shares a prompt with them.
+
+    ``manifest_sha256``, when set, is the SHA-256 of the manifest file: it enters the prepared dataset's
+    identity, and reading a manifest whose contents differ fails. Unset, it is left out of the identity.
     """
 
     manifest: str
     train_tokens: int
     validation_rows: int
+    manifest_sha256: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
 
     def __post_init__(self) -> None:
         if self.train_tokens <= 0 or self.validation_rows <= 0:
@@ -407,7 +411,10 @@ class Split(StrEnum):
 
 
 def _store_records(stores: TokenizedStores) -> dict[str, dict]:
-    return json.loads(StoragePath(stores.manifest).read_text())["stores"]
+    contents = StoragePath(stores.manifest).read_bytes()
+    if stores.manifest_sha256 is not None and hashlib.sha256(contents).hexdigest() != stores.manifest_sha256:
+        raise ValueError(f"The store manifest {stores.manifest} no longer matches its pinned SHA-256")
+    return json.loads(contents)["stores"]
 
 
 def store_cache_paths(stores: TokenizedStores) -> list[str]:

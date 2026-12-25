@@ -1,7 +1,7 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bind a completed Marin SFT export and a frozen chat mix to offline DSpark."""
+"""Bind a completed Marin SFT export and a frozen chat mix or tokenized SFT stores to offline DSpark."""
 
 import json
 import os
@@ -14,7 +14,14 @@ import draccus
 from marin.execution.artifact import is_mutable_version
 from marin.execution.lazy import OUT, ArtifactStep, apply, artifact_identity, lower, resolve
 from marin.execution.step_runner import StepRunner
-from marin.training.drafting.dspark_data import inspect_mix, inspect_teacher, prepare_data
+from marin.training.drafting.dspark_data import (
+    inspect_mix,
+    inspect_teacher,
+    plan_store_split,
+    prepare_data,
+    prepare_store_data,
+    store_cache_paths,
+)
 from marin.training.drafting.dspark_distillation import DSparkExport, require_supported_vllm_release, train_and_export
 from rigging.filesystem.cluster_config import marin_prefix
 from rigging.filesystem.cross_region import is_cross_region_url
@@ -57,25 +64,42 @@ def _hub_model(source: str) -> ModelConfig:
 
 
 def artifacts(
-    config: OfflineDSpark, *, teacher: ArtifactStep, mix: ArtifactStep
+    config: OfflineDSpark, *, teacher: ArtifactStep, mix: ArtifactStep | None
 ) -> tuple[ArtifactStep, ArtifactStep[DSparkExport]]:
-    """Bind the prepared dataset and published DSpark draft artifact."""
+    """Bind the prepared dataset and published DSpark draft artifact.
+
+    ``mix`` is the completed chat mix, and is absent when the recipe reads tokenized stores.
+    """
 
     require_supported_vllm_release()
     family = config.teacher.family.value
     recipe = config.training_recipe()
     tokenizer = download_model(_hub_model(config.teacher.tokenizer_source)) if config.teacher.tokenizer_source else None
-    prepared = apply(
-        f"dspark/data/{family}",
-        prepare_data,
-        version=_RECIPE_VERSION,
-        output=OUT,
-        teacher=teacher,
-        teacher_subdirectory=config.teacher.relative_path,
-        tokenizer_source=tokenizer,
-        mix=mix,
-        config=recipe.data,
-    )
+    if config.stores is not None:
+        prepared = apply(
+            f"dspark/data/{family}",
+            prepare_store_data,
+            version=_RECIPE_VERSION,
+            output=OUT,
+            teacher=teacher,
+            teacher_subdirectory=config.teacher.relative_path,
+            tokenizer_source=tokenizer,
+            stores=config.stores,
+            config=recipe.data,
+        )
+    else:
+        assert mix is not None
+        prepared = apply(
+            f"dspark/data/{family}",
+            prepare_data,
+            version=_RECIPE_VERSION,
+            output=OUT,
+            teacher=teacher,
+            teacher_subdirectory=config.teacher.relative_path,
+            tokenizer_source=tokenizer,
+            mix=mix,
+            config=recipe.data,
+        )
     fingerprint = prepared.fingerprint()
     prepared = replace(prepared, name=f"{prepared.name}/{fingerprint}", expected_fingerprint=fingerprint)
 
@@ -106,14 +130,14 @@ def artifacts(
     return prepared, replace(draft, name=f"{draft.name}/{fingerprint}", expected_fingerprint=fingerprint)
 
 
-def _resolve_recipe(config: str | None, preset: str | None, prefix: str) -> tuple[OfflineDSpark, ArtifactStep]:
+def _resolve_recipe(config: str | None, preset: str | None, prefix: str) -> tuple[OfflineDSpark, ArtifactStep | None]:
     if (config is None) == (preset is None):
         raise click.UsageError("Specify exactly one of --config and --preset")
     if preset is not None:
         return PRESETS[preset](prefix)
     assert config is not None
     recipe = draccus.decode(OfflineDSpark, json.loads(StoragePath(config).read_text()))
-    return recipe, _adopt_input(recipe.data)
+    return recipe, _adopt_input(recipe.data) if recipe.data is not None else None
 
 
 def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dict:
@@ -130,7 +154,17 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
         intermediate_size=settings.intermediate_size,
         tokenizer_source=tokenizer_ref,
     )
-    train, validation = inspect_mix(StoragePath(recipe.data))
+    if recipe.stores is not None:
+        plan = plan_store_split(recipe.stores)
+        data_report = {
+            "store_shards": len(plan.shards),
+            "keep_fraction": plan.keep_fraction,
+            "holdout_fraction": plan.holdout_fraction,
+        }
+    else:
+        assert recipe.data is not None
+        train, validation = inspect_mix(StoragePath(recipe.data))
+        data_report = {"train_shards": len(train), "validation_shards": len(validation)}
     resources = {"gpus": settings.trainer_ranks}
     if recipe.teacher.family is TeacherFamily.SNOWBALL:
         resources["gpus"] += settings.teacher_replicas
@@ -139,15 +173,16 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
     return {
         "decoder": decoder,
         "extraction_taps": settings.extraction_taps,
-        "train_shards": len(train),
-        "validation_shards": len(validation),
+        **data_report,
         **resources,
         "trainer_ranks": settings.trainer_ranks,
     }
 
 
 def _validate_training_locations(recipe: OfflineDSpark, prefix: str) -> None:
-    locations = [recipe.data, prefix]
+    locations = [prefix] if recipe.data is None else [recipe.data, prefix]
+    if recipe.stores is not None:
+        locations.extend(store_cache_paths(recipe.stores))
     if not recipe.teacher.source.startswith("hf://"):
         locations.append(recipe.teacher.source)
     for location in locations:

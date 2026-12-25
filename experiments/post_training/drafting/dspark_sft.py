@@ -20,6 +20,7 @@ from marin.training.drafting.dspark_data import (
     plan_store_split,
     prepare_data,
     prepare_store_data,
+    store_cache_paths,
 )
 from marin.training.drafting.dspark_distillation import DSparkExport, require_supported_vllm_release, train_and_export
 from rigging.filesystem.cluster_config import marin_prefix
@@ -180,6 +181,8 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
 
 def _validate_training_locations(recipe: OfflineDSpark, prefix: str) -> None:
     locations = [prefix] if recipe.data is None else [recipe.data, prefix]
+    if recipe.stores is not None:
+        locations.extend(store_cache_paths(recipe.stores))
     if not recipe.teacher.source.startswith("hf://"):
         locations.append(recipe.teacher.source)
     for location in locations:

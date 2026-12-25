@@ -406,9 +406,18 @@ class Split(StrEnum):
     VALIDATION = VALIDATION_SPLIT
 
 
+def _store_records(stores: TokenizedStores) -> dict[str, dict]:
+    return json.loads(StoragePath(stores.manifest).read_text())["stores"]
+
+
+def store_cache_paths(stores: TokenizedStores) -> list[str]:
+    """Return the cache path of every store the manifest lists."""
+    return [record["cache_path"] for record in _store_records(stores).values()]
+
+
 def plan_store_split(stores: TokenizedStores) -> StorePlan:
     """Read the store manifest and ledgers and size the sample and the holdout."""
-    records = json.loads(StoragePath(stores.manifest).read_text())["stores"]
+    records = _store_records(stores)
     tokenizers = {record["tokenizer"] for record in records.values()}
     if len(tokenizers) != 1:
         raise ValueError(f"The stores must share one tokenizer, got {sorted(tokenizers)}")

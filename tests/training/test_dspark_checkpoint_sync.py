@@ -7,6 +7,7 @@ from marin.training.drafting.checkpoint_sync import (
     TRAINING_STATE_FILE,
     CheckpointSync,
     restore_latest_checkpoint,
+    restored_checkpoint,
 )
 from rigging.filesystem.storage_path import StoragePath
 
@@ -57,3 +58,15 @@ def test_a_replacement_worker_resumes_from_what_the_preempted_one_mirrored(tmp_p
 
     # The mirror keeps only the newest two checkpoints.
     assert sorted(path.name for path in (tmp_path / "mirror").iterdir()) == ["checkpoint-2000", "checkpoint-3000"]
+
+
+def test_a_follower_node_restores_the_mirror_but_never_writes_to_it(tmp_path: Path) -> None:
+    mirror = tmp_path / "mirror"
+    write_checkpoint(mirror, "checkpoint-1000")
+    follower = tmp_path / "follower"
+
+    with restored_checkpoint(follower, StoragePath(str(mirror))):
+        assert [path.name for path in follower.iterdir()] == ["checkpoint-1000"]
+        write_checkpoint(follower, "checkpoint-2000")
+
+    assert [path.name for path in mirror.iterdir()] == ["checkpoint-1000"]

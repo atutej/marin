@@ -59,12 +59,23 @@ from marin.training.drafting.dspark_distillation import (
     DSparkExport,
     TrainedDraft,
     extraction_config,
+    follow_live_draft,
     train_cached_draft,
     train_live_draft,
+)
+from marin.training.drafting.trainer_gang import (
+    INPUTS_ENDPOINT,
+    ONE_NODE,
+    TrainerNode,
+    current_task,
+    published,
+    trainer_node_count,
+    wait_for_published,
 )
 from rigging.filesystem.buckets import filesystem_for
 from rigging.filesystem.cluster_config import marin_temp_bucket
 from rigging.filesystem.storage_path import StoragePath
+from rigging.log_setup import configure_logging
 from rigging.timing import Duration, ExponentialBackoff
 from safetensors.torch import load_file
 
@@ -261,8 +272,23 @@ def live_teacher_inference(teacher: str, recipe: DraftRecipe) -> RemoteInference
 
 def _train_live(config: MochiTraining) -> DSparkExport:
     checkpoint_store = StoragePath(config.output) / RESUME_DIR
-    with TemporaryDirectory(prefix="mochi-dspark-live-") as directory:
-        scratch = Path(directory)
+    nodes = trainer_node_count(config.recipe.trainer_ranks)
+    with ExitStack() as stack:
+        node = ONE_NODE
+        if nodes > 1:
+            index, tasks, host = current_task()
+            if (index, tasks) != (0, nodes):
+                raise ValueError(f"The trainer leader must be task 0 of {nodes}, got task {index} of {tasks}")
+            node = TrainerNode(rank=0, count=nodes, leader_host=host)
+            inputs = {
+                "host": host,
+                "prepared": config.prepared,
+                "teacher": config.teacher,
+                "teacher_identity": config.teacher_identity,
+                "checkpoint_store": str(checkpoint_store),
+            }
+            stack.enter_context(published(INPUTS_ENDPOINT, host, inputs))
+        scratch = Path(stack.enter_context(TemporaryDirectory(prefix="mochi-dspark-live-")))
         _, split = _stage_data(config.prepared, scratch, config.sample)
         draft = train_live_draft(
             teacher=config.teacher,
@@ -272,12 +298,37 @@ def _train_live(config: MochiTraining) -> DSparkExport:
             split=split,
             teacher_inference=live_teacher_inference(config.teacher, config.recipe),
             checkpoint_store=checkpoint_store,
+            node=node,
         )
         destination = StoragePath(config.output) / draft.result.hf_subdirectory
         identity = _publish_draft(draft, destination)
     if checkpoint_store.exists():
         checkpoint_store.rmtree()
     return draft.result.model_copy(update={"source_identity": identity})
+
+
+def follow_live_training(recipe: DraftRecipe, sample: Sample) -> None:
+    """Run a follower node of a multi-node live-teacher trainer, with the inputs its leader publishes."""
+    # The step runner configures logging on the leader; a follower runs outside it.
+    configure_logging()
+    index, tasks, _ = current_task()
+    nodes = trainer_node_count(recipe.trainer_ranks)
+    if tasks != nodes or index == 0:
+        raise ValueError(f"A follower must be task 1 to {nodes - 1} of {nodes}, got task {index} of {tasks}")
+    _, inputs = wait_for_published(INPUTS_ENDPOINT)
+    node = TrainerNode(rank=index, count=nodes, leader_host=inputs["host"])
+    with TemporaryDirectory(prefix="mochi-dspark-live-") as directory:
+        scratch = Path(directory)
+        _, split = _stage_data(inputs["prepared"], scratch, sample)
+        follow_live_draft(
+            teacher=inputs["teacher"],
+            teacher_identity=inputs["teacher_identity"],
+            recipe=recipe,
+            scratch=scratch,
+            split=split,
+            checkpoint_store=StoragePath(inputs["checkpoint_store"]),
+            node=node,
+        )
 
 
 def _publish_draft(draft: TrainedDraft, destination: StoragePath) -> str:

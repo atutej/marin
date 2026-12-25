@@ -40,6 +40,7 @@ from marin.training.drafting.dspark_distillation import (
     validate_draft,
 )
 from marin.training.drafting.mooncake_runtime import metric_totals
+from marin.training.drafting.trainer_gang import RENDEZVOUS_PORT, TrainerNode
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import Duration
 from safetensors.numpy import save_file
@@ -277,6 +278,36 @@ def test_lookahead_keeps_four_requests_per_teacher_gpu(recipe: DraftRecipe) -> N
     assert generation_lookahead(replace(recipe, teacher_replicas=32, trainer_ranks=4)) == 24
     assert generation_lookahead(replace(recipe, teacher_replicas=16, trainer_ranks=4)) == 8
     assert generation_lookahead(replace(recipe, teacher_replicas=8, trainer_ranks=4)) == 0
+    # Two 16-GPU teachers feeding eight ranks keep the same load on each teacher GPU as one feeding four.
+    assert generation_lookahead(replace(recipe, teacher_replicas=16, teacher_jobs=2, trainer_ranks=8)) == 8
+
+
+def test_a_follower_node_joins_the_leaders_rendezvous(tmp_path: Path, recipe: DraftRecipe) -> None:
+    command = _write_config_and_build_command(
+        tmp_path / "teacher",
+        replace(recipe, trainer_ranks=8),
+        "python",
+        tmp_path / "data",
+        tmp_path,
+        tmp_path / "checkpoints",
+        MooncakeStore("10.0.0.1:50051", local_host="10.0.0.2", sample_bytes=3 * 1024**3, lookahead=8),
+        train_ratio=0.9,
+        inputs=TrainerInputs(steps=3, epoch_steps=3, packages={}),
+        endpoint="http://teacher:8000/v1",
+        node=TrainerNode(rank=1, count=2, leader_host="10.0.0.1"),
+    )
+
+    launcher = command[: command.index("speculators.train") - 1]
+    assert launcher == [
+        "python",
+        "-m",
+        "torch.distributed.run",
+        "--nnodes=2",
+        "--node-rank=1",
+        "--nproc-per-node=4",
+        "--master-addr=10.0.0.1",
+        f"--master-port={RENDEZVOUS_PORT}",
+    ]
 
 
 def test_teacher_metrics_sum_over_engines() -> None:

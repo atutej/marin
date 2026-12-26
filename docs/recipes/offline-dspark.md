@@ -49,6 +49,7 @@ Marin input directory ends in its fixed version.
     "source": "s3://<regional-bucket>/<snowball-sft>/<version>",
     "relative_path": "hf/step-<N>"
   },
+  "hidden_states": "live_teacher",
   "data": "s3://<regional-bucket>/<chat-mix>/<version>",
   "max_steps": 100,
   "teacher_replicas": 2,
@@ -58,6 +59,12 @@ Marin input directory ends in its fixed version.
 }
 ```
 
+`hidden_states` says where training reads the teacher's hidden states. With
+`live_teacher`, a vLLM teacher extracts them as training runs: Snowball's on the
+training worker, the only source for Snowball, and Mochi's as its own Iris job
+([Train Mochi against a live teacher](#train-mochi-against-a-live-teacher)). With
+`cached_activations`, available for Mochi, the prefill stage stores them in
+object storage first.
 `draft_layers` and `draft_intermediate_size` set the draft's shape and are required;
 a `null` width uses 1.5 times the teacher's hidden size. The recipe also accepts
 `markov_rank` (default 256), `max_sequence_length` (default 32,768 tokens),
@@ -92,6 +99,7 @@ place of `data`. Both teachers can use the same stores when they share the store
     "family": "snowball",
     "source": "hf://<org>/<model>@<full commit>"
   },
+  "hidden_states": "live_teacher",
   "stores": {
     "manifest": "<path or object storage URI of the store manifest>",
     "train_tokens": 10000000000,
@@ -238,6 +246,36 @@ job names, and `--timeout 14400`. The
 50M mix and its holdout use about 2.4 TiB of temporary object storage for
 teacher activations.
 
+## Train Mochi against a live teacher
+
+A recipe with `"hidden_states": "live_teacher"` trains without the activation
+cache. The training task runs the Mooncake master and the Speculators trainer
+on `trainer_ranks` GPUs. It launches Mochi as its own Iris job on
+`teacher_replicas` GB200 ranks, which inherits the task's region. The trainer asks
+the teacher to prefill each sequence. The teacher writes the hidden states to
+the Mooncake store, and the trainer reads them over RDMA and deletes them, so
+nothing is written to object storage. The teacher job stops when training ends.
+The trainer mirrors checkpoints and resumes as described for
+[Snowball](#submit-the-snowball-iris-job).
+
+The teacher serves the `mochi-sft-step400407` catalog entry with prefill
+settings.
+
+`mochi-live-smoke` runs three steps on 32K-token sequences from the Mochi SFT run's
+tokenized stores, which CoreWeave jobs can read. It uses a 32-rank teacher (eight
+GB200x4 tasks, EP32) and a four-GPU trainer, nine nodes in all.
+Submit only the trainer task. The trainer reads over RDMA, and a single-task
+GPU job sees its node's InfiniBand devices only with the cluster egress policy:
+
+```bash
+uv run iris --cluster=marin job run --no-wait \
+  --job-name mochi-dspark-live --target-cluster cw-us-east-08a --region us-east-08a \
+  --enable-extra-resources --replicas 1 --gpu GB200x4 --egress-policy egress_policy_cluster \
+  --cpu 48 --memory 768GB --disk 256GB --timeout 14400 \
+  --sync-package marin-core --extra cpu --extra dedup -e TMPDIR /cache -e MARIN_PREFIX "$MARIN_PREFIX" \
+  -- python -m experiments.post_training.drafting.dspark_sft --preset mochi-live-smoke --stage train
+```
+
 ## Serve a Mochi draft
 
 Serving Mochi drafts requires ShortConv state to survive rejected proposals.
@@ -286,7 +324,8 @@ A Snowball run survives preemption. Speculators saves a checkpoint every
 the newest two to `<draft output>/resume` on object storage. A retried attempt
 restores the newest mirrored checkpoint and continues from that step. The
 mirror is deleted after the draft is exported. At most `checkpoint_every_steps`
-steps are lost per preemption. Mochi fits do not mirror checkpoints.
+steps are lost per preemption. Mochi fits from cached activations do not mirror
+checkpoints.
 
 ## Serve the draft
 

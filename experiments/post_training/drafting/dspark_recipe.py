@@ -9,7 +9,11 @@ from types import MappingProxyType
 
 from levanter.models.snowball import SnowballConfig
 from marin.training.drafting.dspark_data import DraftDataConfig, GrugShape, TokenizedStores
-from marin.training.drafting.dspark_distillation import DEFAULT_DRAFT_SEED, DraftRecipe
+from marin.training.drafting.dspark_distillation import (
+    DEFAULT_CHECKPOINT_EVERY_STEPS,
+    DEFAULT_DRAFT_SEED,
+    DraftRecipe,
+)
 
 from experiments.grug.moe_hero_ep.heuristic import HERO_MODEL
 from experiments.post_training.drafting import mochi
@@ -79,6 +83,7 @@ class OfflineDSpark:
     seed: int = DEFAULT_DRAFT_SEED
     mochi_sample: mochi.Sample = mochi.Sample.ALL
     markov_rank: int = 256
+    checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
     # Teacher layers whose hidden states feed the draft; None uses the family's default taps.
     feature_taps: tuple[int, ...] | None = None
 
@@ -97,6 +102,7 @@ class OfflineDSpark:
             draft_layers=self.draft_layers,
             draft_intermediate_size=self.draft_intermediate_size,
             markov_rank=self.markov_rank,
+            checkpoint_every_steps=self.checkpoint_every_steps,
             feature_taps=self.feature_taps or default_taps,
             max_anchors=self.max_anchors,
             max_steps=self.max_steps,

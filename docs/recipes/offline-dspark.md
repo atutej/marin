@@ -61,10 +61,11 @@ Marin input directory ends in its fixed version.
 `draft_layers` and `draft_intermediate_size` set the draft's shape and are required;
 a `null` width uses 1.5 times the teacher's hidden size. The recipe also accepts
 `markov_rank` (default 256), `max_sequence_length` (default 32,768 tokens),
-`max_anchors` (default 12,288) and `seed` (default 42). `feature_taps` lists the teacher layers whose
-hidden states feed the draft, in increasing order and before the final layer; it defaults to the family's
-taps, `[2, 12, 22]` for Snowball and `[2, 24, 45]` for Mochi. Each tap widens the draft's input projection
-and the hidden states extracted per token. Set `MARIN_PREFIX` to a
+`max_anchors` (default 12,288), `seed` (default 42) and `checkpoint_every_steps`
+(default 1000, see [Submit the Snowball Iris job](#submit-the-snowball-iris-job)). `feature_taps` lists the
+teacher layers whose hidden states feed the draft, in increasing order and before the final layer; it defaults
+to the family's taps, `[2, 12, 22]` for Snowball and `[2, 24, 45]` for Mochi. Each tap widens the draft's input
+projection and the hidden states extracted per token. Set `MARIN_PREFIX` to a
 durable regional output prefix and `RECIPE_URI` to the stored recipe.
 
 ```bash
@@ -279,6 +280,13 @@ Preparation renders assistant masks with Levanter's SFT chat processor and
 rejects sequences shared across splits after rendering. Runs with different
 step budgets or GPU counts reuse the dataset. The worker checks split sizes
 and counts the packed batches before staging the teacher weights.
+
+A Snowball run survives preemption. Speculators saves a checkpoint every
+`checkpoint_every_steps` optimizer steps (default 1000), and the worker mirrors
+the newest two to `<draft output>/resume` on object storage. A retried attempt
+restores the newest mirrored checkpoint and continues from that step. The
+mirror is deleted after the draft is exported. At most `checkpoint_every_steps`
+steps are lost per preemption. Mochi fits do not mirror checkpoints.
 
 ## Serve the draft
 

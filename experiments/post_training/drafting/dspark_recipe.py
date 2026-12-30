@@ -3,7 +3,7 @@
 
 """Offline DSpark recipes: the teacher, its training data, and the draft training budget."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 
@@ -19,6 +19,7 @@ from marin.training.drafting.dspark_distillation import (
 from experiments.grug.moe_hero_ep.heuristic import HERO_MODEL
 from experiments.post_training.drafting import mochi
 from experiments.post_training.mochi_assets import (
+    MOCHI_SFT2_STEP_404731_EXPORT,
     MOCHI_STEP_400407_EXPORT,
     MOCHI_TOKENIZER_REVISION,
     MOCHI_TOKENIZER_URI,
@@ -82,6 +83,13 @@ MOCHI_STEP_400407 = CompletedSFT(
     artifact_version="2026.11.13",
 )
 
+MOCHI_SFT2_STEP_404731 = CompletedSFT(
+    family=TeacherFamily.MOCHI,
+    source=MOCHI_SFT2_STEP_404731_EXPORT,
+    tokenizer_source=f"hf://{MOCHI_TOKENIZER_URI}@{MOCHI_TOKENIZER_REVISION}",
+    artifact_version="2026.12.29",
+)
+
 
 @dataclass(frozen=True)
 class OfflineDSpark:
@@ -110,6 +118,8 @@ class OfflineDSpark:
     learning_rate: float = DEFAULT_LEARNING_RATE
     # Teacher layers whose hidden states feed the draft; None uses the family's default taps.
     feature_taps: tuple[int, ...] | None = None
+    # The HF directory of a trained draft of this shape to continue training from.
+    initial_draft: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
 
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):
@@ -144,4 +154,5 @@ class OfflineDSpark:
             lr_schedule="linear",
             learning_rate=self.learning_rate,
             seed=self.seed,
+            initial_draft=self.initial_draft,
         )

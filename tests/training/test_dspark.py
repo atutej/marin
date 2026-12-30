@@ -32,6 +32,7 @@ from marin.training.drafting.dspark_distillation import (
     DraftRecipe,
     MooncakeStore,
     TrainerInputs,
+    _stage_initial_draft,
     _write_config_and_build_command,
     extraction_config,
     generation_lookahead,
@@ -194,15 +195,8 @@ def test_teacher_preflight_rejects_an_incomplete_sharded_export(teacher: Path, r
         )
 
 
-def test_draft_config_preserves_feature_taps_and_vocab_mapping(
-    tmp_path: Path, teacher: Path, recipe: DraftRecipe
-) -> None:
-    decoder = inspect_teacher(
-        StoragePath(str(teacher)), recipe.data, layers=recipe.draft_layers, intermediate_size=recipe.intermediate_size
-    )
-    speculative, _ = extraction_config(recipe, tmp_path / "hidden_states")
-    assert speculative["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"] == [1, 3, 4]
-    ckpt = tmp_path / "draft"
+def _write_draft(ckpt: Path, decoder: dict, mapping: np.ndarray) -> dict[str, np.ndarray]:
+    """Write a toy DSpark checkpoint of the ``recipe`` fixture's shape and return its tensors."""
     ckpt.mkdir()
     config = {
         "speculators_model_type": "dspark",
@@ -226,10 +220,23 @@ def test_draft_config_preserves_feature_taps_and_vocab_mapping(
         "markov_head.markov_w1.weight": np.zeros((8, 4), dtype=np.float32),
         "markov_head.markov_w2.weight": np.zeros((3, 4), dtype=np.float32),
         "confidence_head.proj.weight": np.zeros((1, 20), dtype=np.float32),
-        "d2t": np.array([0, 2, 5], dtype=np.int64),
+        "d2t": mapping.astype(np.int64),
     }
+    save_file(weights, ckpt / "model.safetensors")
+    return weights
+
+
+def test_draft_config_preserves_feature_taps_and_vocab_mapping(
+    tmp_path: Path, teacher: Path, recipe: DraftRecipe
+) -> None:
+    decoder = inspect_teacher(
+        StoragePath(str(teacher)), recipe.data, layers=recipe.draft_layers, intermediate_size=recipe.intermediate_size
+    )
+    speculative, _ = extraction_config(recipe, tmp_path / "hidden_states")
+    assert speculative["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"] == [1, 3, 4]
+    ckpt = tmp_path / "draft"
+    weights = _write_draft(ckpt, decoder, np.array([0, 2, 5]))
     weight_file = ckpt / "model.safetensors"
-    save_file(weights, weight_file)
     validate_draft(ckpt, recipe, np.array([0, 2, 5]))
     save_file({**weights, "d2t": np.array([0, 3, 5])}, weight_file)
     with pytest.raises(ValueError, match="vocabulary mapping"):
@@ -395,3 +402,51 @@ def test_trainer_saves_step_checkpoints_and_resumes_from_them(tmp_path: Path, re
     assert trainer["checkpoint_layout"] == "step"
     assert trainer["max_steps"] == 500
     assert "no_resume_from_checkpoint" not in trainer
+
+
+def test_a_run_from_a_trained_draft_loads_it_and_keeps_its_vocabulary(
+    tmp_path: Path, teacher: Path, recipe: DraftRecipe
+) -> None:
+    decoder = inspect_teacher(
+        StoragePath(str(teacher)), recipe.data, layers=recipe.draft_layers, intermediate_size=recipe.intermediate_size
+    )
+    _write_draft(tmp_path / "trained", decoder, np.array([0, 2, 5]))
+    recipe = replace(recipe, initial_draft=str(tmp_path / "trained"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    # Maps built from this run's token counts, which the trained draft's head does not score.
+    np.save(scratch / "d2t.npy", np.array([1, 1, 1]))
+
+    _stage_initial_draft(StoragePath(recipe.initial_draft), scratch, recipe)
+    _write_config_and_build_command(
+        tmp_path / "teacher",
+        recipe,
+        "python",
+        tmp_path / "data",
+        scratch,
+        tmp_path / "checkpoints",
+        ActivationFiles(StoragePath(str(tmp_path / "hidden"))),
+        train_ratio=0.9,
+        inputs=TrainerInputs(steps=3, epoch_steps=3, packages={}),
+        endpoint=None,
+    )
+
+    draft = json.loads((scratch / "train.json").read_text())["draft"]
+    assert draft["from_pretrained"] == str(scratch / "initial-draft")
+    assert "draft_config" not in draft
+    assert np.load(scratch / "d2t.npy").tolist() == [0, 2, 5]
+    # Draft token i is target token i + d2t[i]: targets 0, 3 and 7.
+    assert np.flatnonzero(np.load(scratch / "t2d.npy")).tolist() == [0, 3, 7]
+
+
+def test_a_trained_draft_of_another_shape_is_refused(tmp_path: Path, teacher: Path, recipe: DraftRecipe) -> None:
+    decoder = inspect_teacher(
+        StoragePath(str(teacher)), recipe.data, layers=recipe.draft_layers, intermediate_size=recipe.intermediate_size
+    )
+    _write_draft(tmp_path / "trained", decoder, np.array([0, 2, 5]))
+    recipe = replace(recipe, initial_draft=str(tmp_path / "trained"), markov_rank=8)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    with pytest.raises(ValueError, match="markov_rank"):
+        _stage_initial_draft(StoragePath(recipe.initial_draft), scratch, recipe)

@@ -35,8 +35,6 @@ _SFT2_MIX_SHA256 = "62328517324d92b304c28b7b580a9c5a20c5612e0a2eaf37e954d9fc095e
 _MOCHI_LIVE_4B_DRAFT = "s3://marin-us-east-08a/marin/checkpoints/dspark/mochi-live/809e2c4b/2026.12.22/hf"
 # SFT2's training tokens relative to Mochi SFT's: 36.3B over about 319B.
 _SFT2_TOKEN_RATIO = 0.11
-# Most SFT2 rows are longer than the 4B run's 32,768 tokens; this keeps nearly all of them whole.
-_SFT2_SEQUENCE_LENGTH = 131_072
 
 # The Mochi teacher's deployment, shared by every Mochi preset.
 _on_mochi = partial(
@@ -145,7 +143,8 @@ def _mochi_live_4b(prefix: str) -> tuple[OfflineDSpark, None]:
 def _mochi_live_sft2_from_4b(prefix: str, *, smoke: bool = False) -> tuple[OfflineDSpark, None]:
     """The 4B run's final draft, trained on against the SFT2 teacher with SFT2's mix for 11% of the 4B run's tokens.
 
-    ``smoke`` reads a small sample for three steps, to check that the teacher and trainer fit the sequence length.
+    It keeps the 4B run's 32,768-token sequences: one teacher GPU holds the KV cache of one sequence, which caps
+    the length near 37,000 tokens. ``smoke`` reads a small sample for three steps.
     """
 
     recipe, _ = _mochi_live_4b(prefix)
@@ -161,7 +160,6 @@ def _mochi_live_sft2_from_4b(prefix: str, *, smoke: bool = False) -> tuple[Offli
         teacher=MOCHI_SFT2_STEP_404731,
         stores=stores,
         initial_draft=_MOCHI_LIVE_4B_DRAFT,
-        max_sequence_length=_SFT2_SEQUENCE_LENGTH,
     )
     return (replace(recipe, max_steps=3) if smoke else recipe), None
 

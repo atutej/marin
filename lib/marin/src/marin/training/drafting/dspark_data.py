@@ -22,12 +22,20 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 import datasets
+import draccus
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets.arrow_writer import ArrowWriter
 from levanter.compat.hf_checkpoints import SAFE_TENSORS_INDEX_NAME, SAFE_TENSORS_MODEL
-from levanter.data.text.formats import ChatProcessor
+from levanter.data.text.datasets import DatasetComponent, LmDataConfig, _component_cache_path
+from levanter.data.text.formats import (
+    ChatLmDatasetFormat,
+    ChatProcessor,
+    LmDatasetFormatBase,
+    SerializedChatLmDatasetFormat,
+    TextLmDatasetFormat,
+)
 from levanter.models.snowball import GRUG_MOE_ARCHITECTURE, GRUG_MOE_MODEL_TYPE
 from levanter.store.cache import CacheLedger
 from levanter.store.jagged_array import set_jagged_array_read_cache_bytes
@@ -47,6 +55,9 @@ DRAFT_LAYER_TYPE = "qwen3"
 TOKEN_FREQUENCIES_FILE = "token_frequencies.json"
 SPLITS_FILE = "splits.json"
 STORE_EXEMPLAR = {"input_ids": np.zeros(0, dtype=np.int32)}
+CHAT_STORE_EXEMPLAR = {**STORE_EXEMPLAR, "assistant_masks": np.zeros(0, dtype=np.int32)}
+# Opening tokens that key the holdout hash of a row supervised from its first token.
+HOLDOUT_KEY_TOKENS = 256
 # Rows requested from a store at once; TensorStore issues their reads concurrently.
 STORE_READ_ROWS = 128
 STORE_PREFETCH_BATCHES = 2
@@ -369,10 +380,12 @@ def assistant_mask(input_ids: np.ndarray, header: tuple[int, ...]) -> np.ndarray
 class TokenizedStores:
     """Tokenized Levanter stores of one SFT mix, read as a single dataset.
 
-    ``manifest`` is a JSON file with a ``stores`` object mapping each store name to its ``cache_path`` and
-    ``tokenizer``. ``train_tokens`` is the number of stored tokens to read, before clipping, spread over the
-    stores in proportion to their size. ``validation_rows`` conversations whose prompts hash into the holdout
-    form the validation split; no training conversation shares a prompt with them.
+    ``manifest`` is a Levanter ``LmDataConfig`` JSON file. Every component with a positive weight in its
+    ``train_weights`` is read from its train cache. ``train_tokens`` is the number of stored tokens to read,
+    before clipping, split over the components by weight; a component asked for more tokens than it holds is
+    read whole. Each component's ``format`` decides which tokens of its rows are supervised, as it does in
+    Levanter training. ``validation_rows`` rows whose untrained prefix hashes into the holdout form the
+    validation split; no training row shares that prefix with them.
 
     ``manifest_sha256``, when set, is the SHA-256 of the manifest file: it enters the prepared dataset's
     identity, and reading a manifest whose contents differ fails. Unset, it is left out of the identity.
@@ -390,17 +403,21 @@ class TokenizedStores:
 
 @dataclass(frozen=True)
 class StoreShard:
+    """One cache shard, the evenly spaced share of its rows to read, and its component's format."""
+
     path: str
     rows: int
+    keep_fraction: float
+    format: LmDatasetFormatBase
 
 
 @dataclass(frozen=True)
 class StorePlan:
-    """The shards to read, the sampled share of their rows, and the prompt-hash share held out."""
+    """The shards to read, each component's sampled share, and the prefix-hash share held out."""
 
     tokenizer: str
     shards: tuple[StoreShard, ...]
-    keep_fraction: float
+    keep_fractions: dict[str, float]
     holdout_fraction: float
     validation_rows: int
 
@@ -410,36 +427,59 @@ class Split(StrEnum):
     VALIDATION = VALIDATION_SPLIT
 
 
-def _store_records(stores: TokenizedStores) -> dict[str, dict]:
+def _store_mix(stores: TokenizedStores) -> LmDataConfig:
     contents = StoragePath(stores.manifest).read_bytes()
     if stores.manifest_sha256 is not None and hashlib.sha256(contents).hexdigest() != stores.manifest_sha256:
         raise ValueError(f"The store manifest {stores.manifest} no longer matches its pinned SHA-256")
-    return json.loads(contents)["stores"]
+    return draccus.decode(LmDataConfig, json.loads(contents))
+
+
+def _weighted_caches(mix: LmDataConfig) -> dict[str, tuple[float, str, LmDatasetFormatBase]]:
+    """Return each positively weighted component's weight, train cache path and format, by name."""
+    if not isinstance(mix.train_weights, dict):
+        raise ValueError("The store manifest needs one set of train_weights, not a schedule")
+    caches = {}
+    for name in sorted(mix.train_weights):
+        weight = mix.train_weights[name]
+        if weight <= 0:
+            continue
+        component = mix.components[name]
+        if not isinstance(component, DatasetComponent):
+            raise ValueError(f"Component {name} must be a cached dataset component")
+        path = _component_cache_path(name, component, mix.cache_dir, TRAIN_SPLIT)
+        assert path is not None
+        caches[name] = (weight, path, component.format)
+    if not caches:
+        raise ValueError("The store manifest gives no component a positive weight")
+    return caches
 
 
 def store_cache_paths(stores: TokenizedStores) -> list[str]:
-    """Return the cache path of every store the manifest lists."""
-    return [record["cache_path"] for record in _store_records(stores).values()]
+    """Return the train cache path of every component the manifest reads."""
+    return [path for _, path, _ in _weighted_caches(_store_mix(stores)).values()]
 
 
 def plan_store_split(stores: TokenizedStores) -> StorePlan:
-    """Read the store manifest and ledgers and size the sample and the holdout."""
-    records = _store_records(stores)
-    tokenizers = {record["tokenizer"] for record in records.values()}
-    if len(tokenizers) != 1:
-        raise ValueError(f"The stores must share one tokenizer, got {sorted(tokenizers)}")
+    """Read the store manifest and ledgers and size each component's sample and the holdout."""
+    mix = _store_mix(stores)
+    if mix.tokenizer is None:
+        raise ValueError("The store manifest must name the tokenizer that built its caches")
+    caches = _weighted_caches(mix)
+    total_weight = sum(weight for weight, _, _ in caches.values())
     shards: list[StoreShard] = []
-    total_tokens = 0
-    for name in sorted(records):
-        train = StoragePath(records[name]["cache_path"]) / TRAIN_SPLIT
-        ledger = CacheLedger.load(str(train))
+    keep_fractions = {}
+    sampled_rows = 0.0
+    for name, (weight, path, fmt) in caches.items():
+        ledger = CacheLedger.load(path)
+        tokens = ledger.field_counts["input_ids"]
+        # Factored so a weight equal to the component's token count gives exactly the shared by-size fraction.
+        keep = min(1.0, (stores.train_tokens / total_weight) * (weight / tokens))
+        keep_fractions[name] = keep
         for shard in sorted(ledger.shard_rows):
-            shards.append(StoreShard(str(train / shard), ledger.shard_rows[shard]))
-            total_tokens += ledger.field_counts_by_shard[shard]["input_ids"]
-    keep = min(1.0, stores.train_tokens / total_tokens)
-    sampled_rows = keep * sum(shard.rows for shard in shards)
+            shards.append(StoreShard(str(StoragePath(path) / shard), ledger.shard_rows[shard], keep, fmt))
+            sampled_rows += keep * ledger.shard_rows[shard]
     holdout = min(1.0, HOLDOUT_OVERSAMPLE * stores.validation_rows / sampled_rows)
-    return StorePlan(tokenizers.pop(), tuple(shards), keep, holdout, stores.validation_rows)
+    return StorePlan(mix.tokenizer, tuple(shards), keep_fractions, holdout, stores.validation_rows)
 
 
 def _sampled(index: int, fraction: float) -> bool:
@@ -450,6 +490,39 @@ def _sampled(index: int, fraction: float) -> bool:
 def _prompt_fraction(prompt: np.ndarray) -> float:
     digest = hashlib.blake2b(prompt.astype("<i4", copy=False).tobytes(), digest_size=PROMPT_HASH_BYTES).digest()
     return int.from_bytes(digest, "little") / 2 ** (8 * PROMPT_HASH_BYTES)
+
+
+def _holdout_key(input_ids: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """The tokens before the first supervised one, or the row's opening tokens when it is supervised from the start."""
+    first = int(np.argmax(mask))
+    return input_ids[:first] if first else input_ids[:HOLDOUT_KEY_TOKENS]
+
+
+def _store_exemplar(fmt: LmDatasetFormatBase) -> dict[str, np.ndarray]:
+    if isinstance(fmt, ChatLmDatasetFormat) and fmt.mask_user_turns:
+        return CHAT_STORE_EXEMPLAR
+    return STORE_EXEMPLAR
+
+
+def _store_row_mask(row: dict, fmt: LmDatasetFormatBase, eos_token_id: int) -> np.ndarray:
+    """Mark the tokens of one cached row that Levanter would train on under the component's format.
+
+    A serialized chat supervises its assistant replies. Tokenization appends an EOS after the last turn;
+    generation stops at the turn's closing token and never reaches it, so it stays unsupervised.
+    """
+    ids = np.asarray(row["input_ids"], dtype=np.int32)
+    if isinstance(fmt, SerializedChatLmDatasetFormat):
+        mask = assistant_mask(ids, fmt.assistant_prefix)
+        if len(ids) and ids[-1] == eos_token_id:
+            mask[-1] = False
+        return mask
+    if isinstance(fmt, ChatLmDatasetFormat):
+        if fmt.mask_user_turns:
+            return np.asarray(row["assistant_masks"], dtype=bool)
+        return np.ones(len(ids), dtype=bool)
+    if isinstance(fmt, TextLmDatasetFormat):
+        return np.ones(len(ids), dtype=bool)
+    raise ValueError(f"Store rows of format {type(fmt).__name__} are not supported")
 
 
 @dataclass(frozen=True)
@@ -485,14 +558,13 @@ def _row_table(rows: list[tuple[np.ndarray, np.ndarray]]) -> pa.Table:
 async def _prepare_shard_async(
     shard: StoreShard,
     plan: StorePlan,
-    header: tuple[int, ...],
     eos_token_id: int,
     config: DraftDataConfig,
     directory: Path,
     read_rows: int,
 ) -> _PreparedShard:
-    store = await TreeStore.open_async(STORE_EXEMPLAR, shard.path, mode="r", cache_metadata=True)
-    sampled = [index for index in range(shard.rows) if _sampled(index, plan.keep_fraction)]
+    store = await TreeStore.open_async(_store_exemplar(shard.format), shard.path, mode="r", cache_metadata=True)
+    sampled = [index for index in range(shard.rows) if _sampled(index, shard.keep_fraction)]
     batches = batched(sampled, read_rows)
     pending = deque(asyncio.ensure_future(store.get_batch(batch)) for batch in islice(batches, STORE_PREFETCH_BATCHES))
     name = hashlib.sha256(shard.path.encode()).hexdigest()[:16]
@@ -508,15 +580,10 @@ async def _prepare_shard_async(
         kept: dict[Split, list[tuple[np.ndarray, np.ndarray]]] = {split: [] for split in Split}
         for row in stored:
             ids = np.asarray(row["input_ids"], dtype=np.int32)
-            headers = _header_positions(ids, header)
-            if not len(headers):
+            if (clipped := _clipped_row(ids, _store_row_mask(row, shard.format, eos_token_id), config)) is None:
                 continue
-            held_out = _prompt_fraction(ids[: headers[0]]) < plan.holdout_fraction
-            mask = assistant_mask(ids, header)
-            if ids[-1] == eos_token_id:
-                mask[-1] = False
-            if (clipped := _clipped_row(ids, mask, config)) is not None:
-                kept[Split.VALIDATION if held_out else Split.TRAIN].append(clipped)
+            held_out = _prompt_fraction(_holdout_key(*clipped)) < plan.holdout_fraction
+            kept[Split.VALIDATION if held_out else Split.TRAIN].append(clipped)
         if train := kept[Split.TRAIN]:
             frequencies += np.bincount(
                 np.concatenate([ids[mask] for ids, mask in train]), minlength=config.shape.vocab_size
@@ -544,22 +611,20 @@ def _prepare_shard(
     shard: StoreShard,
     *,
     plan: StorePlan,
-    header: tuple[int, ...],
     eos_token_id: int,
     config: DraftDataConfig,
     directory: str,
     read_rows: int,
 ) -> _PreparedShard:
-    return asyncio.run(_prepare_shard_async(shard, plan, header, eos_token_id, config, Path(directory), read_rows))
+    return asyncio.run(_prepare_shard_async(shard, plan, eos_token_id, config, Path(directory), read_rows))
 
 
 def _prepare_shards(
-    plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig, directory: Path
+    plan: StorePlan, eos_token_id: int, config: DraftDataConfig, directory: Path
 ) -> list[_PreparedShard]:
     prepare = partial(
         _prepare_shard,
         plan=plan,
-        header=header,
         eos_token_id=eos_token_id,
         config=config,
         directory=str(directory),
@@ -604,24 +669,19 @@ def _token_frequencies(shards: list[_PreparedShard], vocab_size: int) -> dict[in
     return {int(token): int(frequencies[token]) for token in np.flatnonzero(frequencies)}
 
 
-def _write_store_dataset(
-    prepared: Path, plan: StorePlan, header: tuple[int, ...], eos_token_id: int, config: DraftDataConfig
-) -> PreparedSplits:
-    """Write the Arrow dataset of tokenized Levanter store shards, one conversation per row.
+def _write_store_dataset(prepared: Path, plan: StorePlan, eos_token_id: int, config: DraftDataConfig) -> PreparedSplits:
+    """Write the Arrow dataset of tokenized Levanter store shards, one stored row per row.
 
-    The stores keep only ``input_ids``, so the assistant mask is recovered from the token IDs. Tokenization
-    appends an EOS after the last turn. Generation stops at the turn's closing token and never reaches it,
-    so it stays in the input but is not supervised.
-
-    A conversation belongs to the holdout when the hash of its prompt, the tokens before its first assistant
-    header, falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows`` of them
-    in shard order and training takes none, so the two splits never share a prompt.
+    Each row is supervised as its component's format directs. A row belongs to the holdout when the hash of
+    its untrained prefix, the tokens before its first supervised one (its opening tokens when it is supervised
+    from the start), falls under ``plan.holdout_fraction``. Validation takes the first ``plan.validation_rows``
+    of them in shard order and training takes none, so the two splits never share that prefix.
 
     Rows keep their shard and row order, so the output does not depend on how many shards are prepared at once.
     """
     directory = prepared.parent / "shards"
     directory.mkdir()
-    shards = _prepare_shards(plan, header, eos_token_id, config, directory)
+    shards = _prepare_shards(plan, eos_token_id, config, directory)
     train, validation = _store_splits(shards, plan.validation_rows)
     # Speculators compares the reloaded input IDs directly with teacher tensors.
     dataset = datasets.concatenate_datasets([train, validation]).with_format("torch")
@@ -721,7 +781,7 @@ def prepare_store_data(
     config: DraftDataConfig,
     tokenizer_source: str | None = None,
 ) -> None:
-    """Write the Speculators Arrow dataset from tokenized Levanter stores with a prompt-disjoint holdout."""
+    """Write the Speculators Arrow dataset from tokenized Levanter stores with a prefix-disjoint holdout."""
 
     _, tokenizer = _teacher_inputs(StoragePath(teacher) / teacher_subdirectory, config, tokenizer_source)
     plan = plan_store_split(stores)
@@ -733,8 +793,15 @@ def prepare_store_data(
         header,
     ):
         raise ValueError("The teacher tokenizer differs from the tokenizer that built the stores")
+    for shard in plan.shards:
+        fmt = shard.format
+        if isinstance(fmt, SerializedChatLmDatasetFormat) and (fmt.message_start_id, fmt.assistant_prefix) != (
+            header[0],
+            header,
+        ):
+            raise ValueError(f"{shard.path} marks assistant replies with tokens other than the teacher's header")
     eos_token_id = tokenizer.eos_token_id
     if eos_token_id is None:
         raise ValueError("The tokenizer needs an EOS token")
 
-    _publish_prepared(output, lambda prepared: _write_store_dataset(prepared, plan, header, eos_token_id, config))
+    _publish_prepared(output, lambda prepared: _write_store_dataset(prepared, plan, eos_token_id, config))

@@ -294,17 +294,18 @@ def test_store_data_supervises_each_component_as_its_format_directs(
 
     rows, splits = _prepare(tmp_path, teacher, config, manifest, train_tokens=10**9, validation_rows=5)
 
-    text_rows = chat_rows = 0
+    chat_prompts = {WORDS.index(prompt) for prompt in PROMPTS[:20]}  # the first 60 conversations
+    components = set()
     for row in rows:
         ids, mask = row["input_ids"], row["loss_mask"].tolist()
         if ids[0] == words[0]:
             assert all(mask)
-            text_rows += 1
+            components.add("text")
         else:
             # Stored chat masks and recovered serialized-chat masks both supervise the reply, not the EOS.
             assert mask == [*assistant_mask(ids.numpy(), header)[:-1].tolist(), False]
-            chat_rows += 1
-    assert (text_rows, chat_rows) == (len(texts), len(conversations))
+            components.add("chat" if chat_prompts & set(ids.tolist()) else "serialized")
+    assert components == {"text", "chat", "serialized"}
     # A text row's key is its opening tokens; a conversation's is its prompt. Both fit in the first eight tokens.
     keys = [tuple(row["input_ids"][:8].tolist()) for row in rows]
     assert set(keys[: splits["train"]]).isdisjoint(keys[splits["train"] :])

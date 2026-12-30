@@ -17,6 +17,7 @@ def _mochi_recipe(tmp_path, **overrides) -> str:
             "tokenizer_source": MOCHI_STEP_400407.tokenizer_source,
             "artifact_version": MOCHI_STEP_400407.artifact_version,
         },
+        "hidden_states": "cached_activations",
         "data": "s3://bucket/mix/2026.11.24",
         "max_steps": 3,
         "teacher_replicas": 8,

@@ -28,12 +28,18 @@ from marin.training.drafting.dspark_data import (
     prepare_data,
 )
 from marin.training.drafting.dspark_distillation import (
+    ActivationFiles,
     DraftRecipe,
+    MooncakeStore,
     TrainerInputs,
     _write_config_and_build_command,
     extraction_config,
+    generation_lookahead,
+    mooncake_extraction_config,
+    sequence_bytes,
     validate_draft,
 )
+from marin.training.drafting.mooncake_runtime import metric_totals
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import Duration
 from safetensors.numpy import save_file
@@ -229,6 +235,69 @@ def test_draft_config_preserves_feature_taps_and_vocab_mapping(
         validate_draft(ckpt, recipe, np.array([0, 2, 5]))
 
 
+def test_live_teacher_and_trainer_share_one_mooncake_store(tmp_path: Path, recipe: DraftRecipe) -> None:
+    master = "10.0.0.1:50051"
+    speculative, transfer = mooncake_extraction_config(recipe, master)
+    command = _write_config_and_build_command(
+        tmp_path / "teacher",
+        recipe,
+        "python",
+        tmp_path / "data",
+        tmp_path,
+        tmp_path / "checkpoints",
+        MooncakeStore(master, local_host="10.0.0.1", sample_bytes=3 * 1024**3, lookahead=24),
+        train_ratio=0.9,
+        inputs=TrainerInputs(steps=3, epoch_steps=3, packages={}),
+        endpoint="http://teacher:8000/v1",
+    )
+    train = json.loads((tmp_path / "train.json").read_text())
+
+    assert speculative["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"] == [1, 3, 4]
+    teacher_store = transfer["kv_connector_extra_config"]["mooncake"]
+    assert teacher_store["master_server_address"] == train["backend"]["mooncake_master"] == master
+    # One serialized config reaches every teacher node, so each host must resolve its own address.
+    assert "local_hostname" not in teacher_store
+    assert train["data"]["hidden_states_backend"] == "mooncake"
+    # Each reader stages one 3 GiB sample; each teacher GPU holds sixteen full-length sequences and stages four.
+    assert train["backend"]["mooncake_local_buffer_gib"] == 4
+    assert teacher_store["global_segment_size"] == 16 * sequence_bytes(recipe)
+    assert teacher_store["local_buffer_size"] >= 4 * sequence_bytes(recipe)
+    assert (train["data"]["num_workers"], train["data"]["prefetch_factor"]) == (8, 1)
+    assert train["generation"] == {
+        "vllm_endpoint": "http://teacher:8000/v1",
+        "on_missing": "generate",
+        "on_generate": "delete",
+        "generation_lookahead": 24,
+    }
+    assert command[1:3] == ["-m", "speculators.train"]
+
+
+def test_lookahead_keeps_four_requests_per_teacher_gpu(recipe: DraftRecipe) -> None:
+    # Eight data workers per rank already keep one request each outstanding.
+    assert generation_lookahead(replace(recipe, teacher_replicas=32, trainer_ranks=4)) == 24
+    assert generation_lookahead(replace(recipe, teacher_replicas=16, trainer_ranks=4)) == 8
+    assert generation_lookahead(replace(recipe, teacher_replicas=8, trainer_ranks=4)) == 0
+
+
+def test_teacher_metrics_sum_over_engines() -> None:
+    exposition = "\n".join(
+        [
+            "# HELP vllm:prompt_tokens_total Number of prefill tokens processed.",
+            'vllm:prompt_tokens_total{engine="0",model_name="m"} 1000.0',
+            'vllm:prompt_tokens_total{engine="1",model_name="m"} 500.0',
+            'vllm:num_requests_running{engine="0",model_name="m"} 3.0',
+            'vllm:num_requests_waiting{engine="1",model_name="m"} 2.0',
+            'vllm:prompt_tokens_created{engine="0",model_name="m"} 1.7e9',
+        ]
+    )
+
+    assert metric_totals(exposition) == {
+        "vllm:prompt_tokens_total": 1500.0,
+        "vllm:num_requests_running": 3.0,
+        "vllm:num_requests_waiting": 2.0,
+    }
+
+
 def test_activation_cache_reuses_completed_rows_until_the_reuse_window_ends(tmp_path, monkeypatch):
     now = 0.0
     monkeypatch.setattr(activation_store, "time", lambda: now)
@@ -283,7 +352,7 @@ def test_trainer_saves_step_checkpoints_and_resumes_from_them(tmp_path: Path, re
         tmp_path / "data",
         tmp_path,
         tmp_path / "checkpoints",
-        StoragePath(str(tmp_path / "hidden")),
+        ActivationFiles(StoragePath(str(tmp_path / "hidden"))),
         train_ratio=0.9,
         inputs=TrainerInputs(steps=500, epoch_steps=1000, packages={}),
         endpoint=None,

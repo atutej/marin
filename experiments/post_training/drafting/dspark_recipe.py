@@ -29,6 +29,16 @@ class TeacherFamily(StrEnum):
     MOCHI = "mochi"
 
 
+class HiddenStateSource(StrEnum):
+    """Where draft training reads the teacher's hidden states."""
+
+    LIVE_TEACHER = "live_teacher"
+    """A vLLM teacher extracts them as training runs: Snowball's on the training worker, Mochi's as its own
+    Iris job that writes them to a Mooncake store."""
+    CACHED_ACTIVATIONS = "cached_activations"
+    """The prefill stage stores them in object storage, and training reads that cache."""
+
+
 _SNOWBALL = SnowballConfig()
 _TARGETS = MappingProxyType(
     {
@@ -40,6 +50,15 @@ _TARGETS = MappingProxyType(
             GrugShape.from_hf_config(HERO_MODEL.to_hf_config(HERO_MODEL.vocab_size).to_dict()),
             (2, 24, 45),
         ),
+    }
+)
+
+# Snowball's teacher fits on the training worker, so it only runs live. Mochi's teacher is a multi-node gang that
+# either prefills the activation cache or serves the trainer live.
+_HIDDEN_STATE_SOURCES = MappingProxyType(
+    {
+        TeacherFamily.SNOWBALL: frozenset({HiddenStateSource.LIVE_TEACHER}),
+        TeacherFamily.MOCHI: frozenset({HiddenStateSource.LIVE_TEACHER, HiddenStateSource.CACHED_ACTIVATIONS}),
     }
 )
 
@@ -71,6 +90,7 @@ class OfflineDSpark:
     """
 
     teacher: CompletedSFT
+    hidden_states: HiddenStateSource
     max_steps: int
     teacher_replicas: int
     trainer_ranks: int
@@ -90,6 +110,11 @@ class OfflineDSpark:
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):
             raise ValueError("Set exactly one of data and stores")
+        supported = _HIDDEN_STATE_SOURCES[self.teacher.family]
+        if self.hidden_states not in supported:
+            raise ValueError(
+                f"{self.teacher.family} teachers read hidden states from {sorted(supported)}, not {self.hidden_states}"
+            )
 
     def training_recipe(self) -> DraftRecipe:
         shape, default_taps = _TARGETS[self.teacher.family]

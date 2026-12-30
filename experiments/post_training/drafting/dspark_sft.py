@@ -173,7 +173,7 @@ def _preflight(recipe: OfflineDSpark, teacher: ArtifactStep, prefix: str) -> dic
         plan = plan_store_split(recipe.stores)
         data_report = {
             "store_shards": len(plan.shards),
-            "keep_fraction": plan.keep_fraction,
+            "keep_fractions": plan.keep_fractions,
             "holdout_fraction": plan.holdout_fraction,
         }
     else:

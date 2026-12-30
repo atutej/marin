@@ -18,8 +18,10 @@ from experiments.post_training.drafting.mochi_mix import scaled_mix, smoke_mix
 # tokenized stores.
 Preset = Callable[[str], tuple[OfflineDSpark, ArtifactStep | None]]
 
-# The Hero SFT run's tokenized stores, which share Mochi's tokenizer and live in CoreWeave storage.
-_HERO_SFT_STORES = "experiments/grug/moe_hero_ep/hero_sft_stores_2026_09_29.json"
+# The Hero SFT run's tokenized stores (experiments/grug/moe_hero_ep/hero_sft_stores_2026_09_29.json) as a Levanter
+# data config. They share Mochi's tokenizer and live in CoreWeave storage. Each store is weighted by its token count,
+# so a token budget reads every store at the same fraction.
+_HERO_SFT_MIX = "experiments/post_training/drafting/hero_sft_mix_2026_09_29.json"
 
 # The Mochi teacher's deployment, shared by every Mochi preset.
 _on_mochi = partial(
@@ -98,7 +100,7 @@ def _mochi_agentic_50m_two_layer(prefix: str) -> tuple[OfflineDSpark, ArtifactSt
 
 def _mochi_live_smoke(prefix: str) -> tuple[OfflineDSpark, None]:
     recipe = _on_live_mochi(
-        stores=TokenizedStores(manifest=_HERO_SFT_STORES, train_tokens=20_000_000, validation_rows=50),
+        stores=TokenizedStores(manifest=_HERO_SFT_MIX, train_tokens=20_000_000, validation_rows=50),
         max_steps=3,
         max_anchors=1024,
         draft_layers=1,
@@ -111,7 +113,7 @@ def _mochi_live_4b(prefix: str) -> tuple[OfflineDSpark, None]:
     """A 4B-token run of a 5-layer, 3x-FFN draft against a four-node EP16 teacher."""
 
     recipe = _on_live_mochi(
-        stores=TokenizedStores(manifest=_HERO_SFT_STORES, train_tokens=4_000_000_000, validation_rows=1000),
+        stores=TokenizedStores(manifest=_HERO_SFT_MIX, train_tokens=4_000_000_000, validation_rows=1000),
         teacher_replicas=16,
         max_steps=100_000,
         max_sequence_length=32768,

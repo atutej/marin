@@ -138,26 +138,58 @@ def test_conversation_without_an_assistant_turn_has_no_supervised_tokens(tokeniz
     assert not assistant_mask(ids, assistant_header(tokenizer)).any()
 
 
-def _write_stores(root: Path, tokenizer: MarinTokenizer, tokenizer_path: str) -> str:
-    """Write two Levanter stores holding three replies to each of 40 prompts, and return their manifest."""
+def _conversations(tokenizer: MarinTokenizer) -> list[np.ndarray]:
+    """Three replies to each of 40 prompts, each followed by the EOS that tokenization appends."""
     eos = tokenizer.encode(EOS)
-    conversations = [
+    return [
         np.asarray(
             [*_render(tokenizer, ("system", "system"), ("user", prompt), ("assistant", answer)), *eos], dtype=np.int32
         )
         for prompt in PROMPTS
         for answer in ANSWERS
     ]
-    records = {}
-    for number, name in enumerate(("alpha", "beta")):
-        train = root / name / "train"
-        shard = str(train / "part-00000-of-00001")
-        write_levanter_cache(({"input_ids": ids} for ids in conversations[number::2]), shard, metadata={}, batch_size=16)
-        consolidate_shard_cache_ledgers([shard], str(train), STORE_EXEMPLAR)
-        records[name] = {"cache_path": str(root / name), "tokenizer": tokenizer_path}
+
+
+def _write_cache(root: Path, rows: list[dict[str, np.ndarray]], exemplar: dict) -> str:
+    shard = str(root / "part-00000-of-00001")
+    write_levanter_cache(iter(rows), shard, metadata={}, batch_size=16)
+    consolidate_shard_cache_ledgers([shard], str(root), exemplar)
+    return str(root)
+
+
+def _serialized_chat(tokenizer: MarinTokenizer) -> dict:
+    header = [int(token) for token in assistant_header(tokenizer)]
+    return {"type": "serialized_chat", "message_start_id": header[0], "assistant_prefix": header}
+
+
+def _write_manifest(root: Path, tokenizer_path: str, components: dict[str, tuple[str, dict]], weights: dict) -> str:
     manifest = root / "manifest.json"
-    manifest.write_text(json.dumps({"stores": records}))
+    manifest.write_text(
+        json.dumps(
+            {
+                "tokenizer": tokenizer_path,
+                "components": {
+                    name: {"type": "cached", "cache_dir": cache, "flat_cache": True, "format": fmt}
+                    for name, (cache, fmt) in components.items()
+                },
+                "train_weights": weights,
+            }
+        )
+    )
     return str(manifest)
+
+
+def _write_stores(root: Path, tokenizer: MarinTokenizer, tokenizer_path: str, weights: dict | None = None) -> str:
+    """Write two serialized-chat stores splitting the conversations between them, and return their manifest."""
+    conversations = _conversations(tokenizer)
+    components = {
+        name: (
+            _write_cache(root / name, [{"input_ids": ids} for ids in conversations[number::2]], STORE_EXEMPLAR),
+            _serialized_chat(tokenizer),
+        )
+        for number, name in enumerate(("alpha", "beta"))
+    }
+    return _write_manifest(root, tokenizer_path, components, weights or {"alpha": 1.0, "beta": 1.0})
 
 
 def _prepare(
@@ -210,6 +242,75 @@ def test_store_data_reads_about_the_requested_number_of_tokens(
     assert splits["train"] + splits["validation"] <= 50
 
 
+def test_store_plan_splits_the_budget_by_weight(tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer) -> None:
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher), weights={"alpha": 3.0, "beta": 1.0})
+    store_tokens = 60 * 13  # each store holds 60 conversations of 13 tokens
+
+    plan = dspark_data.plan_store_split(TokenizedStores(manifest, train_tokens=400, validation_rows=3))
+
+    assert plan.keep_fractions == pytest.approx({"alpha": 300 / store_tokens, "beta": 100 / store_tokens})
+
+
+def test_store_plan_with_token_count_weights_reads_every_store_at_one_fraction(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer
+) -> None:
+    # A store's token count as its weight reproduces the by-size split exactly, row for row.
+    manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher), weights={"alpha": 780, "beta": 780})
+
+    plan = dspark_data.plan_store_split(TokenizedStores(manifest, train_tokens=400, validation_rows=3))
+
+    assert plan.keep_fractions == {"alpha": 400 / 1560, "beta": 400 / 1560}
+
+
+def test_store_data_supervises_each_component_as_its_format_directs(
+    tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig
+) -> None:
+    root = tmp_path / "stores"
+    conversations = _conversations(tokenizer)
+    header = assistant_header(tokenizer)
+    words = [WORDS.index(word) for word in ("hello", "world", "held", "done")]
+    texts = [np.asarray([*words, WORDS.index(prompt), *words], dtype=np.int32) for prompt in PROMPTS]
+    # Chat tokenization records the reply mask itself; the EOS it appends is not part of the reply.
+    chats = [
+        {"input_ids": ids, "assistant_masks": np.append(assistant_mask(ids, header)[:-1], False).astype(np.int32)}
+        for ids in conversations[:60]
+    ]
+    manifest = _write_manifest(
+        root,
+        str(teacher),
+        {
+            "serialized": (
+                _write_cache(root / "serialized", [{"input_ids": ids} for ids in conversations[60:]], STORE_EXEMPLAR),
+                _serialized_chat(tokenizer),
+            ),
+            "chat": (_write_cache(root / "chat", chats, dspark_data.CHAT_STORE_EXEMPLAR), {"type": "chat"}),
+            "text": (
+                _write_cache(root / "text", [{"input_ids": ids} for ids in texts], STORE_EXEMPLAR),
+                {"type": "text"},
+            ),
+        },
+        {"serialized": 1.0, "chat": 1.0, "text": 1.0},
+    )
+
+    rows, splits = _prepare(tmp_path, teacher, config, manifest, train_tokens=10**9, validation_rows=5)
+
+    chat_prompts = {WORDS.index(prompt) for prompt in PROMPTS[:20]}  # the first 60 conversations
+    components = set()
+    for row in rows:
+        ids, mask = row["input_ids"], row["loss_mask"].tolist()
+        if ids[0] == words[0]:
+            assert all(mask)
+            components.add("text")
+        else:
+            # Stored chat masks and recovered serialized-chat masks both supervise the reply, not the EOS.
+            assert mask == [*assistant_mask(ids.numpy(), header)[:-1].tolist(), False]
+            components.add("chat" if chat_prompts & set(ids.tolist()) else "serialized")
+    assert components == {"text", "chat", "serialized"}
+    # A text row's key is its opening tokens; a conversation's is its prompt. Both fit in the first eight tokens.
+    keys = [tuple(row["input_ids"][:8].tolist()) for row in rows]
+    assert set(keys[: splits["train"]]).isdisjoint(keys[splits["train"] :])
+
+
 def test_store_data_does_not_depend_on_how_shards_are_split_into_reads(
     tmp_path: Path, teacher: Path, tokenizer: MarinTokenizer, config: DraftDataConfig, monkeypatch
 ) -> None:
@@ -244,7 +345,8 @@ def test_store_data_refuses_a_manifest_that_no_longer_matches_its_pinned_hash(
     manifest = _write_stores(tmp_path / "stores", tokenizer, str(teacher))
     pinned = hashlib.sha256(Path(manifest).read_bytes()).hexdigest()
     records = json.loads(Path(manifest).read_text())
-    records["stores"].pop("beta")
+    records["components"].pop("beta")
+    records["train_weights"].pop("beta")
     Path(manifest).write_text(json.dumps(records))
 
     with pytest.raises(ValueError, match="manifest"):

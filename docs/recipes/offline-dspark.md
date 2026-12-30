@@ -80,6 +80,61 @@ ranks. Run `--stage prepare` on CPU
 to stage an uncached Hub teacher. Planning and preflight check the promoted
 vLLM wheel against the recipe's source pin.
 
+## Train from tokenized SFT stores
+
+A recipe can read the tokenized Levanter stores of an SFT run instead of a chat mix. Set `stores` in
+place of `data`. Both teachers can use the same stores when they share the stores' tokenizer.
+
+```json
+{
+  "teacher": {
+    "family": "snowball",
+    "source": "hf://<org>/<model>@<full commit>"
+  },
+  "stores": {
+    "manifest": "<path or object storage URI of the store manifest>",
+    "train_tokens": 10000000000,
+    "validation_rows": 4000
+  },
+  "max_steps": 100000,
+  "teacher_replicas": 4,
+  "trainer_ranks": 2,
+  "draft_layers": 3,
+  "draft_intermediate_size": 7936
+}
+```
+
+The manifest is a Levanter `LmDataConfig` JSON file, the format an SFT run trains from, so a recipe can
+point at the manifest of the SFT run it distills. Its top-level `tokenizer` must match the teacher's: the
+same vocabulary size, EOS token and assistant header. Preparation fails otherwise, because the stored token
+IDs are only valid for that tokenizer. Set `teacher.tokenizer_source` when the teacher export stores its
+tokenizer separately.
+
+Preparation reads every component with a positive weight in `train_weights` from its train cache. A
+component's `format` decides which of its tokens are supervised, as in Levanter training:
+
+- `serialized_chat`: caches of rendered conversations that keep only token IDs. Every token from each
+  assistant header (`assistant_prefix`, which must be the teacher's) up to the next message start is
+  supervised, including the closing token. The EOS that tokenization appends after the last turn is not,
+  because generation stops at the closing token and never reaches it.
+- `chat`: the assistant mask stored with each conversation, or every token when `mask_user_turns` is off.
+- `text`: every token.
+
+`train_tokens` is the number of stored tokens to read, counted before clipping to `max_sequence_length`. It
+is split over the components by weight, and each component's rows are taken at even spacing. A component
+asked for more tokens than it holds is read whole. Weighting each component by its token count reads every
+component at the same fraction. Levanter treats a manifest without `train_weights` as equal weights, and so
+does preparation.
+
+`validation_rows` rows form the validation split. A row is held out when the hash of its untrained prefix,
+the tokens before its first supervised one, falls in the held-out share. For a conversation that prefix is
+its prompt, so no training conversation shares a prompt with a validation one. A row supervised from its
+first token, such as text, is keyed by its opening tokens instead. Held-out rows beyond `validation_rows`
+are dropped. Preparation fails if the sample has fewer held-out rows than `validation_rows`.
+
+Preflight reports the shard count, each component's sampled share and the held-out share. Choose
+`teacher_replicas` and `trainer_ranks` for the hardware. A worker holds all its GPUs on one node.
+
 ## Prepare the Mochi agentic smoke mix
 
 The preset binds the retained BF16 Mochi Hero SFT step 400,407 export and the

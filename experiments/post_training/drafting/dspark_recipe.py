@@ -8,7 +8,7 @@ from enum import StrEnum
 from types import MappingProxyType
 
 from levanter.models.snowball import SnowballConfig
-from marin.training.drafting.dspark_data import DraftDataConfig, GrugShape
+from marin.training.drafting.dspark_data import DraftDataConfig, GrugShape, TokenizedStores
 from marin.training.drafting.dspark_distillation import DEFAULT_DRAFT_SEED, DraftRecipe
 
 from experiments.grug.moe_hero_ep.heuristic import HERO_MODEL
@@ -61,13 +61,19 @@ MOCHI_STEP_400407 = CompletedSFT(
 
 @dataclass(frozen=True)
 class OfflineDSpark:
+    """A teacher, its training data, and the draft training budget.
+
+    Set exactly one of ``data``, a completed train/validation chat mix, and ``stores``, tokenized SFT stores.
+    """
+
     teacher: CompletedSFT
-    data: str
     max_steps: int
     teacher_replicas: int
     trainer_ranks: int
     draft_layers: int
     draft_intermediate_size: int | None
+    data: str | None = None
+    stores: TokenizedStores | None = None
     max_sequence_length: int = 32768
     max_anchors: int = 12288
     seed: int = DEFAULT_DRAFT_SEED
@@ -75,6 +81,10 @@ class OfflineDSpark:
     markov_rank: int = 256
     # Teacher layers whose hidden states feed the draft; None uses the family's default taps.
     feature_taps: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.data is None) == (self.stores is None):
+            raise ValueError("Set exactly one of data and stores")
 
     def training_recipe(self) -> DraftRecipe:
         shape, default_taps = _TARGETS[self.teacher.family]

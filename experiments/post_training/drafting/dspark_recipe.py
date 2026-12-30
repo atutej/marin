@@ -12,6 +12,7 @@ from marin.training.drafting.dspark_data import DraftDataConfig, GrugShape, Toke
 from marin.training.drafting.dspark_distillation import (
     DEFAULT_CHECKPOINT_EVERY_STEPS,
     DEFAULT_DRAFT_SEED,
+    DEFAULT_LEARNING_RATE,
     DraftRecipe,
 )
 
@@ -104,6 +105,9 @@ class OfflineDSpark:
     mochi_sample: mochi.Sample = mochi.Sample.ALL
     markov_rank: int = 256
     checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
+    # Copies of the live teacher, each its own Iris job on ``teacher_replicas`` GPUs.
+    teacher_jobs: int = 1
+    learning_rate: float = DEFAULT_LEARNING_RATE
     # Teacher layers whose hidden states feed the draft; None uses the family's default taps.
     feature_taps: tuple[int, ...] | None = None
 
@@ -133,9 +137,11 @@ class OfflineDSpark:
             max_steps=self.max_steps,
             trainer_ranks=self.trainer_ranks,
             teacher_replicas=self.teacher_replicas,
+            teacher_jobs=self.teacher_jobs,
             cross_entropy_weight=0.1,
             total_variation_weight=0.9,
             optimizer="muon",
             lr_schedule="linear",
+            learning_rate=self.learning_rate,
             seed=self.seed,
         )

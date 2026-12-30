@@ -10,8 +10,8 @@ mirrored checkpoint into the save path before training starts and uploads each n
 
 import logging
 import threading
-from collections.abc import Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from types import TracebackType
 
@@ -133,3 +133,12 @@ class CheckpointSync(AbstractContextManager["CheckpointSync"]):
             except Exception:
                 # A failed pass is retried on the next tick; the final pass on exit raises if it still fails.
                 logger.exception("Checkpoint mirroring failed; retrying")
+
+
+@contextmanager
+def restored_checkpoint(root: Path, store: StoragePath) -> Iterator[None]:
+    """Restore the newest mirrored checkpoint into ``root`` for a trainer node that does not mirror."""
+    root.mkdir(parents=True, exist_ok=True)
+    step = restore_latest_checkpoint(store, root)
+    logger.info("Restored the checkpoint at step %s from %s", step, store)
+    yield

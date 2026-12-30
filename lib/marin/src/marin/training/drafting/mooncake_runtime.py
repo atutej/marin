@@ -14,8 +14,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import requests
-from iris.cluster.client.job_info import get_job_info
 from rigging.timing import Duration, ExponentialBackoff
+
+from marin.training.drafting.trainer_gang import trainer_task
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +29,7 @@ _VLLM_WAITING = "vllm:num_requests_waiting"
 
 
 def task_address() -> str:
-    info = get_job_info()
-    if info is None:
-        raise ValueError("Live Mochi training needs an Iris task address that the teacher job can reach")
-    return info.advertise_host
+    return trainer_task().advertise_host
 
 
 def _master_is_listening() -> bool:
@@ -96,8 +94,8 @@ def _trainer_gpus() -> str:
 
 
 @contextmanager
-def utilization_log(metrics_url: str) -> Iterator[None]:
-    """Log trainer GPU use and the teacher's prompt throughput and queue every interval while training runs."""
+def utilization_log(metrics_urls: list[str]) -> Iterator[None]:
+    """Log trainer GPU use and the teachers' summed prompt throughput and queue every interval while training runs."""
 
     stop = threading.Event()
 
@@ -105,12 +103,13 @@ def utilization_log(metrics_url: str) -> Iterator[None]:
         previous = None
         while not stop.wait(_UTILIZATION_LOG_INTERVAL.to_seconds()):
             try:
-                totals = metric_totals(requests.get(metrics_url, timeout=10).text)
+                samples = [metric_totals(requests.get(url, timeout=10).text) for url in metrics_urls]
+                totals = {name: sum(sample[name] for sample in samples) for name in samples[0]}
                 now = time.monotonic()
                 rate = (totals[_VLLM_PROMPT_TOKENS] - previous[1]) / (now - previous[0]) if previous is not None else 0.0
                 previous = (now, totals[_VLLM_PROMPT_TOKENS])
                 logger.info(
-                    "Utilization: trainer GPUs %s; teacher %.0f prompt tokens/s, %d running, %d waiting",
+                    "Utilization: trainer GPUs %s; teachers %.0f prompt tokens/s, %d running, %d waiting",
                     _trainer_gpus(),
                     rate,
                     totals[_VLLM_RUNNING],

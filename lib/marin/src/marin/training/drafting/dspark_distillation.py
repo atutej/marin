@@ -9,8 +9,8 @@ import math
 import os
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, Protocol
@@ -28,7 +28,7 @@ from marin.inference.config import InferenceModelConfig, RemoteInferenceConfig, 
 from marin.inference.iris import remote_inference
 from marin.inference.vllm_server import IsolatedCudaVllm, VllmEnvironment, VllmLauncherWithEnvironment, VllmType
 from marin.training.drafting.activation_store import OBJECT_STORE_BACKEND
-from marin.training.drafting.checkpoint_sync import CheckpointSync
+from marin.training.drafting.checkpoint_sync import CheckpointSync, restored_checkpoint
 from marin.training.drafting.dspark_data import (
     ARROW_DATASET_DIR,
     DRAFT_CONFIG_FILE,
@@ -47,6 +47,16 @@ from marin.training.drafting.dspark_data import (
     tensor_files,
 )
 from marin.training.drafting.mooncake_runtime import MOONCAKE_RPC_PORT, mooncake_master, task_address, utilization_log
+from marin.training.drafting.trainer_gang import (
+    ONE_NODE,
+    RENDEZVOUS_PORT,
+    TEACHERS_ENDPOINT,
+    TrainerNode,
+    published,
+    teacher_url_for,
+    teacher_urls_metadata,
+    wait_for_published,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +71,9 @@ CHECKPOINT_LAYOUT = "step"
 KEPT_LOCAL_CHECKPOINTS = 3
 DEFAULT_DRAFT_SEED = 42
 DEFAULT_CHECKPOINT_EVERY_STEPS = 1000
+DEFAULT_LEARNING_RATE = 3e-4
+# The trainer writes its step checkpoints under this subdirectory of its scratch directory.
+_CHECKPOINTS_DIR = "checkpoints"
 _EPOCHS = 1
 _MARKOV_HEAD = "vanilla"
 _LOSS_IMPLEMENTATION = "eager"
@@ -105,9 +118,9 @@ from speculators.train.vocab_mapping import build_vocab_mappings_from_distributi
 
 (
     dataset_path, train_rows, seq_len, step_budget, freq_path,
-    d2t_path, t2d_path, draft_size, target_size, ranks,
+    d2t_path, t2d_path, draft_size, target_size, ranks, node_ranks,
 ) = sys.argv[1:]
-if torch.cuda.device_count() != int(ranks):
+if torch.cuda.device_count() != int(node_ranks):
     raise RuntimeError("Trainer CUDA devices disagree with the recipe")
 # Count epoch-zero batches exactly as Speculators does, without starting the teacher.
 lengths = load_from_disk(dataset_path).select(range(int(train_rows))).with_format(None)["seq_len"]
@@ -158,7 +171,9 @@ class DraftRecipe:
     draft_vocab_size: int = 32000
     block_size: int = 8
     markov_rank: int = 256
-    learning_rate: float = 3e-4
+    learning_rate: float = DEFAULT_LEARNING_RATE
+    # Live-teacher runs serve this many copies of the teacher, each as its own Iris job on ``teacher_replicas`` GPUs.
+    teacher_jobs: int = field(default=1, metadata={"fingerprint_omit_value": 1})
     checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
     seed: int = DEFAULT_DRAFT_SEED
 
@@ -174,7 +189,12 @@ class DraftRecipe:
         max_length = self.data.max_sequence_length
         if not max_length > self.block_size or not 0 < self.max_anchors <= max_length:
             raise ValueError("The sequence length and anchor budget must fit the draft block")
-        if min(self.max_steps, self.trainer_ranks, self.teacher_replicas, self.checkpoint_every_steps) <= 0:
+        if (
+            min(
+                self.max_steps, self.trainer_ranks, self.teacher_replicas, self.teacher_jobs, self.checkpoint_every_steps
+            )
+            <= 0
+        ):
             raise ValueError("Step budget, checkpoint interval and GPU counts must be positive")
 
     @property
@@ -308,7 +328,7 @@ def _staging_bytes(payload: int) -> int:
 
 def generation_lookahead(recipe: DraftRecipe) -> int:
     """Return the samples each trainer rank requests ahead, so every teacher GPU has a few requests outstanding."""
-    per_rank = _REQUESTS_PER_TEACHER_GPU * recipe.teacher_replicas // recipe.trainer_ranks
+    per_rank = _REQUESTS_PER_TEACHER_GPU * recipe.teacher_replicas * recipe.teacher_jobs // recipe.trainer_ranks
     return max(0, per_rank - _LIVE_DATA_WORKERS_PER_RANK)
 
 
@@ -574,6 +594,7 @@ def _write_config_and_build_command(
     train_ratio: float,
     inputs: TrainerInputs,
     endpoint: str | None,
+    node: TrainerNode = ONE_NODE,
 ) -> list[str]:
     backend, backend_settings = hidden_states.backend()
     workers, prefetch = hidden_states.data_loading()
@@ -639,14 +660,30 @@ def _write_config_and_build_command(
     config_path = scratch / "train.json"
     config_path.write_text(json.dumps(train_config))
     train = [python]
-    if recipe.trainer_ranks > 1:
+    if node.count > 1:
+        train += [
+            "-m",
+            "torch.distributed.run",
+            f"--nnodes={node.count}",
+            f"--node-rank={node.rank}",
+            f"--nproc-per-node={recipe.trainer_ranks // node.count}",
+            f"--master-addr={node.leader_host}",
+            f"--master-port={RENDEZVOUS_PORT}",
+        ]
+    elif recipe.trainer_ranks > 1:
         train += ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={recipe.trainer_ranks}"]
     train.extend([*hidden_states.entrypoint(), "--config", str(config_path)])
     return train
 
 
 def _prepare_trainer_inputs(
-    python: str, data: Path, scratch: Path, recipe: DraftRecipe, train_rows: int, env: dict[str, str]
+    python: str,
+    data: Path,
+    scratch: Path,
+    recipe: DraftRecipe,
+    train_rows: int,
+    env: dict[str, str],
+    node_ranks: int,
 ) -> TrainerInputs:
     """Write vocabulary maps and return the step counts and installed package versions."""
     result = json.loads(
@@ -665,6 +702,7 @@ def _prepare_trainer_inputs(
                 str(recipe.draft_vocab_size),
                 str(recipe.data.shape.vocab_size),
                 str(recipe.trainer_ranks),
+                str(node_ranks),
             ],
             env=env,
             text=True,
@@ -679,7 +717,7 @@ def _speculators_environment(devices: str) -> dict[str, str]:
     return env
 
 
-def _fit(
+def _train(
     *,
     teacher_path: Path,
     teacher_identity: str,
@@ -690,15 +728,16 @@ def _fit(
     devices: str,
     teacher_endpoint: Callable[[str], AbstractContextManager[str | None]],
     checkpoint_store: StoragePath | None,
-) -> TrainedDraft:
-    """Train in an isolated Speculators environment.
+    node: TrainerNode,
+) -> TrainerInputs:
+    """Run this node's share of the trainer in an isolated Speculators environment, with checkpoints in ``scratch``.
 
     ``teacher_endpoint`` receives that environment's Python executable and yields the teacher's
     OpenAI-compatible URL, or None when every hidden state is already cached.
     """
     env = {**_speculators_environment(devices), **hidden_states.environment()}
     data = scratch / "data"
-    training = scratch / "checkpoints"
+    training = scratch / _CHECKPOINTS_DIR
     decoder = draft_decoder_config(
         json.loads((teacher_path / CONFIG_NAME).read_text()),
         recipe.data,
@@ -707,10 +746,15 @@ def _fit(
     )
     (scratch / DRAFT_CONFIG_FILE).write_text(json.dumps(decoder, indent=2) + "\n")
     python = _install_speculators(scratch, env, hidden_states.packages())
-    inputs = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env)
+    inputs = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env, recipe.trainer_ranks // node.count)
     logger.info("Training DSpark for %s for %d optimizer steps", teacher_identity, inputs.steps)
     # Without a store the checkpoints stay on this worker and a preempted attempt starts over.
-    checkpoints = CheckpointSync(training, checkpoint_store) if checkpoint_store is not None else nullcontext()
+    if checkpoint_store is None:
+        checkpoints = nullcontext()
+    elif node.is_leader:
+        checkpoints = CheckpointSync(training, checkpoint_store)
+    else:
+        checkpoints = restored_checkpoint(training, checkpoint_store)
     with checkpoints, teacher_endpoint(python) as endpoint:
         train = _write_config_and_build_command(
             teacher_path,
@@ -723,10 +767,40 @@ def _fit(
             train_ratio=split.train_ratio,
             inputs=inputs,
             endpoint=endpoint,
+            node=node,
         )
         subprocess.run(train, env=env, check=True)
+    return inputs
+
+
+def _fit(
+    *,
+    teacher_path: Path,
+    teacher_identity: str,
+    recipe: DraftRecipe,
+    scratch: Path,
+    hidden_states: TrainerHiddenStates,
+    split: PreparedSplits,
+    devices: str,
+    teacher_endpoint: Callable[[str], AbstractContextManager[str | None]],
+    checkpoint_store: StoragePath | None,
+    node: TrainerNode = ONE_NODE,
+) -> TrainedDraft:
+    """Train on the leading node and identify the trained draft's model files."""
+    inputs = _train(
+        teacher_path=teacher_path,
+        teacher_identity=teacher_identity,
+        recipe=recipe,
+        scratch=scratch,
+        hidden_states=hidden_states,
+        split=split,
+        devices=devices,
+        teacher_endpoint=teacher_endpoint,
+        checkpoint_store=checkpoint_store,
+        node=node,
+    )
     return _prepare_checkpoint(
-        training=training,
+        training=scratch / _CHECKPOINTS_DIR,
         teacher_identity=teacher_identity,
         recipe=recipe,
         expected_steps=inputs.steps,
@@ -736,7 +810,7 @@ def _fit(
 
 
 def _stage_frozen_weights(source: StoragePath, teacher_path: Path) -> None:
-    teacher_path.mkdir()
+    teacher_path.mkdir(parents=True, exist_ok=True)
     index = json.loads((source / SAFE_TENSORS_INDEX_NAME).read_text())
     tensors = (EMBEDDING, LM_HEAD, FINAL_NORM, GATE_DOWN, GATE_UP)
     weights = {name: index["weight_map"][name] for name in tensors}
@@ -862,14 +936,50 @@ def mooncake_teacher_inference(
     return replace(base, model=replace(base.model, api_model=served_name), engine=engine)
 
 
+# Every trainer node stages the teacher's frozen weights here: the trainer sends this path as the model name,
+# so it must match the name the teacher serves on all nodes.
+_LIVE_TEACHER_DIR = "dspark-live-teacher"
+
+
+def _live_teacher_path() -> Path:
+    return Path(os.environ.get("TMPDIR", "/tmp")) / _LIVE_TEACHER_DIR
+
+
 @contextmanager
-def _mooncake_teacher_url(python: str, teacher: RemoteInferenceConfig) -> Iterator[str]:
-    with mooncake_master(python), remote_inference(teacher) as session:
-        session.wait_until_ready()
-        if session.metrics_url is None:
+def _mooncake_teacher_url(python: str, teachers: list[RemoteInferenceConfig], node: TrainerNode) -> Iterator[str]:
+    """Run the Mooncake master and the teacher jobs, publish their URLs to the other nodes, and yield this node's."""
+    with ExitStack() as stack:
+        stack.enter_context(mooncake_master(python))
+        sessions = [stack.enter_context(remote_inference(teacher)) for teacher in teachers]
+        for session in sessions:
+            session.wait_until_ready()
+        metrics = [session.metrics_url for session in sessions if session.metrics_url is not None]
+        if len(metrics) != len(sessions):
             raise ValueError("The live teacher must expose vLLM metrics")
-        with utilization_log(session.metrics_url):
-            yield session.model.endpoint.base_url
+        urls = [session.model.endpoint.base_url for session in sessions]
+        stack.enter_context(utilization_log(metrics))
+        if node.count > 1:
+            stack.enter_context(published(TEACHERS_ENDPOINT, urls[0], teacher_urls_metadata(urls)))
+        yield teacher_url_for(node, teacher_urls_metadata(urls))
+
+
+@contextmanager
+def _published_teacher_url(node: TrainerNode) -> Iterator[str]:
+    _, metadata = wait_for_published(TEACHERS_ENDPOINT)
+    yield teacher_url_for(node, metadata)
+
+
+def _live_store(recipe: DraftRecipe, master_host: str) -> MooncakeStore:
+    return MooncakeStore(
+        master=f"{master_host}:{MOONCAKE_RPC_PORT}",
+        local_host=task_address(),
+        sample_bytes=sequence_bytes(recipe),
+        lookahead=generation_lookahead(recipe),
+    )
+
+
+def _node_devices(recipe: DraftRecipe, node: TrainerNode) -> str:
+    return ",".join(_worker_gpu_devices().split(",")[: recipe.trainer_ranks // node.count])
 
 
 def train_live_draft(
@@ -881,25 +991,20 @@ def train_live_draft(
     split: PreparedSplits,
     teacher_inference: RemoteInferenceConfig,
     checkpoint_store: StoragePath,
+    node: TrainerNode = ONE_NODE,
 ) -> TrainedDraft:
-    """Train against a teacher served as its own Iris job and identify the model files to publish.
+    """Train against teachers served as their own Iris jobs and identify the model files to publish.
 
     ``scratch/data`` holds the staged prepared dataset, and ``checkpoint_store`` mirrors step checkpoints so a
-    preempted attempt resumes. This task runs the Mooncake master and the trainer;
-    the teacher writes each requested sequence's hidden states to the store, and the trainer deletes them once
-    read, so no activations reach object storage.
+    preempted attempt resumes. This task leads the trainer: it runs the Mooncake master, the
+    ``recipe.teacher_jobs`` teacher jobs and trainer node 0. The teachers write each requested sequence's hidden
+    states to the store, and the trainer deletes them once read, so no activations reach object storage.
     """
 
     require_supported_vllm_release()
     _require_training_rows(split, recipe.trainer_ranks)
-    host = task_address()
-    store = MooncakeStore(
-        master=f"{host}:{MOONCAKE_RPC_PORT}",
-        local_host=host,
-        sample_bytes=sequence_bytes(recipe),
-        lookahead=generation_lookahead(recipe),
-    )
-    teacher_path = scratch / "teacher"
+    store = _live_store(recipe, task_address())
+    teacher_path = _live_teacher_path()
     _stage_frozen_weights(StoragePath(teacher), teacher_path)
     served = mooncake_teacher_inference(teacher_inference, recipe, master=store.master, served_name=str(teacher_path))
     return _fit(
@@ -909,7 +1014,38 @@ def train_live_draft(
         scratch=scratch,
         hidden_states=store,
         split=split,
-        devices=",".join(_worker_gpu_devices().split(",")[: recipe.trainer_ranks]),
-        teacher_endpoint=lambda python: _mooncake_teacher_url(python, served),
+        devices=_node_devices(recipe, node),
+        teacher_endpoint=lambda python: _mooncake_teacher_url(python, [served] * recipe.teacher_jobs, node),
         checkpoint_store=checkpoint_store,
+        node=node,
+    )
+
+
+def follow_live_draft(
+    *,
+    teacher: str,
+    teacher_identity: str,
+    recipe: DraftRecipe,
+    scratch: Path,
+    split: PreparedSplits,
+    checkpoint_store: StoragePath,
+    node: TrainerNode,
+) -> None:
+    """Run one follower node of a live-teacher trainer whose leader serves the teachers and mirrors checkpoints."""
+
+    require_supported_vllm_release()
+    store = _live_store(recipe, node.leader_host)
+    teacher_path = _live_teacher_path()
+    _stage_frozen_weights(StoragePath(teacher), teacher_path)
+    _train(
+        teacher_path=teacher_path,
+        teacher_identity=teacher_identity,
+        recipe=recipe,
+        scratch=scratch,
+        hidden_states=store,
+        split=split,
+        devices=_node_devices(recipe, node),
+        teacher_endpoint=lambda python: _published_teacher_url(node),
+        checkpoint_store=checkpoint_store,
+        node=node,
     )

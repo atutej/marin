@@ -4,6 +4,7 @@
 """Named offline DSpark recipes."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from types import MappingProxyType
 
@@ -11,7 +12,12 @@ from marin.execution.lazy import ArtifactStep
 from marin.training.drafting.dspark_data import TokenizedStores
 
 from experiments.post_training.drafting import mochi
-from experiments.post_training.drafting.dspark_recipe import MOCHI_STEP_400407, HiddenStateSource, OfflineDSpark
+from experiments.post_training.drafting.dspark_recipe import (
+    MOCHI_SFT2_STEP_404731,
+    MOCHI_STEP_400407,
+    HiddenStateSource,
+    OfflineDSpark,
+)
 from experiments.post_training.drafting.mochi_mix import scaled_mix, smoke_mix
 
 # A preset builds a complete recipe for an output prefix and returns the mix it trains on, or None when it reads
@@ -22,6 +28,15 @@ Preset = Callable[[str], tuple[OfflineDSpark, ArtifactStep | None]]
 # data config. They share Mochi's tokenizer and live in CoreWeave storage. Each store is weighted by its token count,
 # so a token budget reads every store at the same fraction.
 _HERO_SFT_MIX = "experiments/post_training/drafting/hero_sft_mix_2026_09_29.json"
+# The data config Mochi SFT2 trained from (#13703): its new SFT stores and 10% clean-books replay.
+_SFT2_MIX = "s3://marin-us-east-08a/marin/experiments/mochi-sft2/manifests/ricardo-lean-repair-books/data.json"
+_SFT2_MIX_SHA256 = "62328517324d92b304c28b7b580a9c5a20c5612e0a2eaf37e954d9fc095e37ac"
+# The final draft of the mochi-live-4b run.
+_MOCHI_LIVE_4B_DRAFT = "s3://marin-us-east-08a/marin/checkpoints/dspark/mochi-live/809e2c4b/2026.12.22/hf"
+# SFT2's training tokens relative to Mochi SFT's: 36.3B over about 319B.
+_SFT2_TOKEN_RATIO = 0.11
+# Most SFT2 rows are longer than the 4B run's 32,768 tokens; this keeps nearly all of them whole.
+_SFT2_SEQUENCE_LENGTH = 131_072
 
 # The Mochi teacher's deployment, shared by every Mochi preset.
 _on_mochi = partial(
@@ -127,6 +142,30 @@ def _mochi_live_4b(prefix: str) -> tuple[OfflineDSpark, None]:
     return recipe, None
 
 
+def _mochi_live_sft2_from_4b(prefix: str, *, smoke: bool = False) -> tuple[OfflineDSpark, None]:
+    """The 4B run's final draft, trained on against the SFT2 teacher with SFT2's mix for 11% of the 4B run's tokens.
+
+    ``smoke`` reads a small sample for three steps, to check that the teacher and trainer fit the sequence length.
+    """
+
+    recipe, _ = _mochi_live_4b(prefix)
+    assert recipe.stores is not None
+    stores = TokenizedStores(
+        manifest=_SFT2_MIX,
+        train_tokens=20_000_000 if smoke else round(_SFT2_TOKEN_RATIO * recipe.stores.train_tokens),
+        validation_rows=50 if smoke else recipe.stores.validation_rows,
+        manifest_sha256=_SFT2_MIX_SHA256,
+    )
+    recipe = replace(
+        recipe,
+        teacher=MOCHI_SFT2_STEP_404731,
+        stores=stores,
+        initial_draft=_MOCHI_LIVE_4B_DRAFT,
+        max_sequence_length=_SFT2_SEQUENCE_LENGTH,
+    )
+    return (replace(recipe, max_steps=3) if smoke else recipe), None
+
+
 PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
     {
         "mochi-agentic": _mochi_agentic,
@@ -135,5 +174,7 @@ PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
         "mochi-agentic-50m-two-layer": _mochi_agentic_50m_two_layer,
         "mochi-live-smoke": _mochi_live_smoke,
         "mochi-live-4b": _mochi_live_4b,
+        "mochi-live-sft2-from-4b": _mochi_live_sft2_from_4b,
+        "mochi-live-sft2-from-4b-smoke": partial(_mochi_live_sft2_from_4b, smoke=True),
     }
 )

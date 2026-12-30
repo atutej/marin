@@ -79,6 +79,7 @@ _MARKOV_HEAD = "vanilla"
 _LOSS_IMPLEMENTATION = "eager"
 _D2T_FILE = "d2t.npy"
 _T2D_FILE = "t2d.npy"
+_INITIAL_DRAFT_DIR = "initial-draft"
 _D2T_TENSOR = "d2t"
 _SPECULATOR_TYPE = "dspark"
 _SAMPLE_FROM_ANCHOR = True
@@ -176,6 +177,9 @@ class DraftRecipe:
     teacher_jobs: int = field(default=1, metadata={"fingerprint_omit_value": 1})
     checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
     seed: int = DEFAULT_DRAFT_SEED
+    # The HF directory of a trained draft of this recipe's shape. Training starts from its weights and draft
+    # vocabulary, with a fresh optimizer and schedule; unset, the draft starts from scratch.
+    initial_draft: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
 
     def __post_init__(self) -> None:
         if self.draft_layers <= 0 or (self.draft_intermediate_size is not None and self.draft_intermediate_size <= 0):
@@ -598,12 +602,17 @@ def _write_config_and_build_command(
 ) -> list[str]:
     backend, backend_settings = hidden_states.backend()
     workers, prefetch = hidden_states.data_loading()
+    initial = scratch / _INITIAL_DRAFT_DIR
     train_config = {
         "speculator_type": _SPECULATOR_TYPE,
         "seed": recipe.seed,
         "verifier": {"verifier_name_or_path": str(teacher)},
         "draft": {
-            "draft_config": str(scratch / DRAFT_CONFIG_FILE),
+            **(
+                {"from_pretrained": str(initial)}
+                if recipe.initial_draft is not None
+                else {"draft_config": str(scratch / DRAFT_CONFIG_FILE)}
+            ),
             "draft_vocab_size": recipe.draft_vocab_size,
             "d2t_path": str(scratch / _D2T_FILE),
             "t2d_path": str(scratch / _T2D_FILE),
@@ -711,6 +720,24 @@ def _prepare_trainer_inputs(
     return TrainerInputs(**result)
 
 
+def _stage_initial_draft(source: StoragePath, scratch: Path, recipe: DraftRecipe) -> None:
+    """Download the starting draft and replace the vocabulary maps with its own.
+
+    The draft's output head scores the draft vocabulary it was trained with, so the maps built from this run's
+    token counts are overwritten by the starting draft's.
+    """
+    initial = scratch / _INITIAL_DRAFT_DIR
+    source.download_to(str(initial), recursive=True, batch_size=8)
+    files = tensor_files(initial)
+    with safe_open(initial / files[_D2T_TENSOR], framework="np") as weights:
+        mapping = weights.get_tensor(_D2T_TENSOR)
+    validate_draft(initial, recipe, mapping)
+    targets = np.zeros(recipe.data.shape.vocab_size, dtype=bool)
+    targets[mapping + np.arange(recipe.draft_vocab_size)] = True
+    np.save(scratch / _D2T_FILE, mapping)
+    np.save(scratch / _T2D_FILE, targets)
+
+
 def _speculators_environment(devices: str) -> dict[str, str]:
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": devices}
     env.pop("PYTHONPATH", None)
@@ -747,6 +774,8 @@ def _train(
     (scratch / DRAFT_CONFIG_FILE).write_text(json.dumps(decoder, indent=2) + "\n")
     python = _install_speculators(scratch, env, hidden_states.packages())
     inputs = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env, recipe.trainer_ranks // node.count)
+    if recipe.initial_draft is not None:
+        _stage_initial_draft(StoragePath(recipe.initial_draft), scratch, recipe)
     logger.info("Training DSpark for %s for %d optimizer steps", teacher_identity, inputs.steps)
     # Without a store the checkpoints stay on this worker and a preempted attempt starts over.
     if checkpoint_store is None:

@@ -395,10 +395,13 @@ class TokenizedStores:
     train_tokens: int
     validation_rows: int
     manifest_sha256: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
+    # Rows the prompt-hash holdout reserves per validation row requested. Rows sharing a prompt fall in or out
+    # together, so a small sample can need more than the default.
+    holdout_oversample: float = field(default=HOLDOUT_OVERSAMPLE, metadata={"fingerprint_omit_value": HOLDOUT_OVERSAMPLE})
 
     def __post_init__(self) -> None:
-        if self.train_tokens <= 0 or self.validation_rows <= 0:
-            raise ValueError("The token budget and validation row count must be positive")
+        if self.train_tokens <= 0 or self.validation_rows <= 0 or self.holdout_oversample < 1:
+            raise ValueError("The token budget and validation row count must be positive, and the oversample at least 1")
 
 
 @dataclass(frozen=True)
@@ -478,7 +481,7 @@ def plan_store_split(stores: TokenizedStores) -> StorePlan:
         for shard in sorted(ledger.shard_rows):
             shards.append(StoreShard(str(StoragePath(path) / shard), ledger.shard_rows[shard], keep, fmt))
             sampled_rows += keep * ledger.shard_rows[shard]
-    holdout = min(1.0, HOLDOUT_OVERSAMPLE * stores.validation_rows / sampled_rows)
+    holdout = min(1.0, stores.holdout_oversample * stores.validation_rows / sampled_rows)
     return StorePlan(mix.tokenizer, tuple(shards), keep_fractions, holdout, stores.validation_rows)
 
 

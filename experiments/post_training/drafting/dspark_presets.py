@@ -172,6 +172,35 @@ def _mochi_live_sft2_from_4b(prefix: str, *, smoke: bool = False) -> tuple[Offli
     return replace(recipe, max_steps=3 if smoke else round(_SFT2_TOKEN_RATIO * _MOCHI_LIVE_4B_STEPS)), None
 
 
+def _mochi_constructed_fit(prefix: str) -> tuple[OfflineDSpark, None]:
+    """Teacher activations on a small Hero SFT sample, for fitting constructed (untrained) drafts in closed form.
+
+    Only the prepare and prefill stages run; the 1-layer draft shape matches the 1-layer sweep's taps and data
+    layout and is never trained.
+    """
+
+    recipe = _on_mochi(
+        stores=TokenizedStores(
+            manifest=_HERO_SFT_MIX, train_tokens=6_000_000, validation_rows=64, holdout_oversample=4
+        ),
+        teacher_replicas=16,
+        max_steps=1,
+        max_sequence_length=8192,
+        max_anchors=1024,
+        draft_layers=1,
+        draft_intermediate_size=4096,
+    )
+    return recipe, None
+
+
+def _mochi_constructed_counts(prefix: str) -> tuple[OfflineDSpark, None]:
+    """A larger Hero SFT token sample for the constructed draft's vocabulary and bigram counts; never prefilled."""
+
+    recipe, _ = _mochi_constructed_fit(prefix)
+    assert recipe.stores is not None
+    return replace(recipe, stores=replace(recipe.stores, train_tokens=200_000_000, holdout_oversample=2)), None
+
+
 PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
     {
         "mochi-agentic": _mochi_agentic,
@@ -182,5 +211,7 @@ PRESETS: MappingProxyType[str, Preset] = MappingProxyType(
         "mochi-live-4b": _mochi_live_4b,
         "mochi-live-sft2-from-4b": _mochi_live_sft2_from_4b,
         "mochi-live-sft2-from-4b-smoke": partial(_mochi_live_sft2_from_4b, smoke=True),
+        "mochi-constructed-fit": _mochi_constructed_fit,
+        "mochi-constructed-counts": _mochi_constructed_counts,
     }
 )

@@ -26,6 +26,7 @@ from marin.external_dependencies import VLLM_GPU_RELEASE
 from marin.inference.config import InferenceModelConfig
 from marin.inference.vllm_server import IsolatedCudaVllm, VllmEnvironment, VllmLauncherWithEnvironment, VllmType
 from marin.training.drafting.activation_store import OBJECT_STORE_BACKEND
+from marin.training.drafting.checkpoint_sync import CheckpointSync
 from marin.training.drafting.dspark_data import (
     ARROW_DATASET_DIR,
     DRAFT_CONFIG_FILE,
@@ -52,7 +53,11 @@ VLLM_SOURCE_COMMIT = "47a8e415bff17b9376f02d9b92edcc67e962eaee"
 _TEACHER_PORT = 18000
 HF_DRAFT_SUBDIRECTORY = "hf"
 HIDDEN_STATES_DIR = "hidden_states"
+RESUME_DIR = "resume"
+CHECKPOINT_LAYOUT = "step"
+KEPT_LOCAL_CHECKPOINTS = 3
 DEFAULT_DRAFT_SEED = 42
+DEFAULT_CHECKPOINT_EVERY_STEPS = 1000
 _EPOCHS = 1
 _MARKOV_HEAD = "vanilla"
 _LOSS_IMPLEMENTATION = "eager"
@@ -86,7 +91,8 @@ lengths = load_from_disk(dataset_path).select(range(int(train_rows))).with_forma
 sampler = MultipackDistributedBatchSamplerV2(
     batch_max_length=int(seq_len), lengths=list(lengths), num_replicas=int(ranks), rank=0,
 )
-steps = min(len(sampler), int(step_budget))
+epoch_steps = len(sampler)
+steps = min(epoch_steps, int(step_budget))
 if steps == 0:
     raise RuntimeError("The prepared mix has no packed training batches")
 freq = {int(k): v for k, v in json.loads(Path(freq_path).read_text()).items()}
@@ -95,9 +101,19 @@ np.save(d2t_path, d2t.numpy())
 np.save(t2d_path, t2d.numpy())
 print(json.dumps({
     "steps": steps,
+    "epoch_steps": epoch_steps,
     "packages": {name: version(name) for name in ("torch", "transformers", "datasets")},
 }))
 """
+
+
+@dataclass(frozen=True)
+class TrainerInputs:
+    """Step counts and package versions measured before training starts."""
+
+    steps: int
+    epoch_steps: int
+    packages: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -120,6 +136,7 @@ class DraftRecipe:
     block_size: int = 8
     markov_rank: int = 256
     learning_rate: float = 3e-4
+    checkpoint_every_steps: int = DEFAULT_CHECKPOINT_EVERY_STEPS
     seed: int = DEFAULT_DRAFT_SEED
 
     def __post_init__(self) -> None:
@@ -134,8 +151,8 @@ class DraftRecipe:
         max_length = self.data.max_sequence_length
         if not max_length > self.block_size or not 0 < self.max_anchors <= max_length:
             raise ValueError("The sequence length and anchor budget must fit the draft block")
-        if min(self.max_steps, self.trainer_ranks, self.teacher_replicas) <= 0:
-            raise ValueError("Step budget and GPU counts must be positive")
+        if min(self.max_steps, self.trainer_ranks, self.teacher_replicas, self.checkpoint_every_steps) <= 0:
+            raise ValueError("Step budget, checkpoint interval and GPU counts must be positive")
 
     @property
     def extraction_taps(self) -> tuple[int, ...]:
@@ -390,7 +407,7 @@ def _write_config_and_build_command(
     hidden_states: StoragePath,
     *,
     train_ratio: float,
-    steps: int,
+    inputs: TrainerInputs,
     endpoint: str | None,
 ) -> list[str]:
     object_store = hidden_states.scheme in ("s3", "gs")
@@ -430,9 +447,12 @@ def _write_config_and_build_command(
         "scheduler": {"scheduler_type": recipe.lr_schedule},
         "trainer": {
             "save_path": str(training),
-            "no_resume_from_checkpoint": True,
+            # Speculators saves every ``checkpoint_freq`` of an epoch and resumes from the newest one it finds.
+            "checkpoint_freq": min(1.0, recipe.checkpoint_every_steps / inputs.epoch_steps),
+            "checkpoint_layout": CHECKPOINT_LAYOUT,
+            "save_total_limit": KEPT_LOCAL_CHECKPOINTS,
             "epochs": _EPOCHS,
-            "max_steps": steps,
+            "max_steps": inputs.steps,
             "gradient_checkpointing": True,
         },
         "dflash": {"block_size": recipe.block_size, "sample_from_anchor": _SAMPLE_FROM_ANCHOR},
@@ -460,8 +480,8 @@ def _write_config_and_build_command(
 
 def _prepare_trainer_inputs(
     python: str, data: Path, scratch: Path, recipe: DraftRecipe, train_rows: int, env: dict[str, str]
-) -> tuple[int, dict[str, str]]:
-    """Write vocabulary maps and return the capped step count and installed package versions."""
+) -> TrainerInputs:
+    """Write vocabulary maps and return the step counts and installed package versions."""
     result = json.loads(
         subprocess.check_output(
             [
@@ -483,7 +503,7 @@ def _prepare_trainer_inputs(
             text=True,
         )
     )
-    return result["steps"], result["packages"]
+    return TrainerInputs(**result)
 
 
 def _speculators_environment(devices: str) -> dict[str, str]:
@@ -502,6 +522,7 @@ def _fit(
     split: PreparedSplits,
     devices: str,
     server_context: AbstractContextManager[VllmEnvironment | None],
+    checkpoint_store: StoragePath | None,
 ) -> TrainedDraft:
     env = _speculators_environment(devices)
     data = scratch / "data"
@@ -517,9 +538,11 @@ def _fit(
     rigging_source = Path(rigging.__path__[0]).resolve().parents[1]
     extra_packages = (str(rigging_source),) if hidden_states.scheme in ("s3", "gs") else ()
     python = _install_speculators(scratch, env, extra_packages)
-    steps, packages = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env)
-    logger.info("Training DSpark for %s for %d optimizer steps", teacher_identity, steps)
-    with server_context as server:
+    inputs = _prepare_trainer_inputs(python, data, scratch, recipe, split.train, env)
+    logger.info("Training DSpark for %s for %d optimizer steps", teacher_identity, inputs.steps)
+    # Without a store the checkpoints stay on this worker and a preempted attempt starts over.
+    checkpoints = CheckpointSync(training, checkpoint_store) if checkpoint_store is not None else nullcontext()
+    with checkpoints, server_context as server:
         train = _write_config_and_build_command(
             teacher_path,
             recipe,
@@ -529,7 +552,7 @@ def _fit(
             training,
             hidden_states,
             train_ratio=split.train_ratio,
-            steps=steps,
+            inputs=inputs,
             endpoint=server.server_url if server is not None else None,
         )
         subprocess.run(train, env=env, check=True)
@@ -537,9 +560,9 @@ def _fit(
         training=training,
         teacher_identity=teacher_identity,
         recipe=recipe,
-        expected_steps=steps,
+        expected_steps=inputs.steps,
         mapping=np.load(scratch / _D2T_FILE, allow_pickle=False),
-        packages=packages,
+        packages=inputs.packages,
     )
 
 
@@ -578,6 +601,7 @@ def train_cached_draft(
         split=split,
         devices=devices,
         server_context=nullcontext(),
+        checkpoint_store=None,
     )
 
 
@@ -600,6 +624,7 @@ def train_and_export(
     split = PreparedSplits(**json.loads((prepared_source / SPLITS_FILE).read_text()))
     _require_training_rows(split, recipe.trainer_ranks)
     teacher_devices, trainer_devices = _gpu_device_split(_worker_gpu_devices(), recipe)
+    checkpoint_store = StoragePath(output) / RESUME_DIR
     with TemporaryDirectory(prefix="marin-dspark-") as directory:
         scratch = Path(directory)
         hidden_states = scratch / HIDDEN_STATES_DIR
@@ -622,9 +647,12 @@ def train_and_export(
             split=split,
             devices=trainer_devices,
             server_context=_teacher_environment(teacher_path, recipe, hidden_states, teacher_devices),
+            checkpoint_store=checkpoint_store,
         )
         export = StoragePath(output) / draft.result.hf_subdirectory
         export.mkdirs()
         for name in draft.files:
             (export / name).upload_from(str(draft.directory / name))
+        if checkpoint_store.exists():
+            checkpoint_store.rmtree()
         return draft.result

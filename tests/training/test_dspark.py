@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import datasets
@@ -26,7 +27,13 @@ from marin.training.drafting.dspark_data import (
     inspect_teacher,
     prepare_data,
 )
-from marin.training.drafting.dspark_distillation import DraftRecipe, extraction_config, validate_draft
+from marin.training.drafting.dspark_distillation import (
+    DraftRecipe,
+    TrainerInputs,
+    _write_config_and_build_command,
+    extraction_config,
+    validate_draft,
+)
 from rigging.filesystem.storage_path import StoragePath
 from rigging.timing import Duration
 from safetensors.numpy import save_file
@@ -265,3 +272,26 @@ def test_activation_cache_retries_without_exposing_partial_rows(tmp_path):
 
     cache = activation_store.get_or_build_activation_cache(root, reusable_for=reusable_for, populate=populate)
     assert [activation_store.activation_path(cache, row).read_bytes() for row in range(2)] == [b"complete"] * 2
+
+
+def test_trainer_saves_step_checkpoints_and_resumes_from_them(tmp_path: Path, recipe: DraftRecipe) -> None:
+    recipe = replace(recipe, checkpoint_every_steps=250)
+    _write_config_and_build_command(
+        tmp_path,
+        recipe,
+        "python",
+        tmp_path / "data",
+        tmp_path,
+        tmp_path / "checkpoints",
+        StoragePath(str(tmp_path / "hidden")),
+        train_ratio=0.9,
+        inputs=TrainerInputs(steps=500, epoch_steps=1000, packages={}),
+        endpoint=None,
+    )
+
+    trainer = json.loads((tmp_path / "train.json").read_text())["trainer"]
+
+    assert trainer["checkpoint_freq"] == 0.25
+    assert trainer["checkpoint_layout"] == "step"
+    assert trainer["max_steps"] == 500
+    assert "no_resume_from_checkpoint" not in trainer

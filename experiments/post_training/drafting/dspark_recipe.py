@@ -15,6 +15,7 @@ from marin.training.drafting.dspark_distillation import (
     DEFAULT_LEARNING_RATE,
     DraftRecipe,
 )
+from marin.training.drafting.dspark_rollout import RolloutSampling
 
 from experiments.grug.moe_hero_ep.heuristic import HERO_MODEL
 from experiments.post_training.drafting import mochi
@@ -92,6 +93,16 @@ MOCHI_SFT2_STEP_404731 = CompletedSFT(
 
 
 @dataclass(frozen=True)
+class TargetRollout:
+    """Train on replies the teacher generates for the prepared rows' prompts in place of the stored replies."""
+
+    sampling: RolloutSampling
+    train_rows: int
+    """Training rows rolled out, a fixed random choice from the prepared rows. Training makes one pass over them."""
+    serving: mochi.RolloutServing
+
+
+@dataclass(frozen=True)
 class OfflineDSpark:
     """A teacher, its training data, and the draft training budget.
 
@@ -120,10 +131,13 @@ class OfflineDSpark:
     feature_taps: tuple[int, ...] | None = None
     # The HF directory of a trained draft of this shape to continue training from.
     initial_draft: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
+    rollout: TargetRollout | None = None
 
     def __post_init__(self) -> None:
         if (self.data is None) == (self.stores is None):
             raise ValueError("Set exactly one of data and stores")
+        if self.rollout is not None and self.teacher.family is not TeacherFamily.MOCHI:
+            raise ValueError("Only Mochi teachers generate rollouts")
         supported = _HIDDEN_STATE_SOURCES[self.teacher.family]
         if self.hidden_states not in supported:
             raise ValueError(

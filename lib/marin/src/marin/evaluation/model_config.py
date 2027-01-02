@@ -16,6 +16,7 @@ from rigging.filesystem.storage_path import StoragePath
 
 from marin.evaluation.eval_env import EVALUATION_REQUEST_TIMEOUT_SECONDS
 from marin.inference.config import (
+    LevanterEngineConfig,
     ObjectStoreLoadMode,
     ServingGeometry,
     SpeculativeServingConfig,
@@ -25,6 +26,7 @@ from marin.inference.config import (
     uses_native_vllm_group,
     validate_serving_geometry_args,
 )
+from marin.inference.vllm_gpu_releases import vllm_gpu_release
 
 
 class ServeBackend(StrEnum):
@@ -80,7 +82,7 @@ class ServeConfig:
     ``backend`` selects vLLM or Levanter. Parallelism, context, and engine limits become first-class
     inference settings. ``data_parallel_size`` counts replicas within one server. Its tensor and
     data ranks can fill multiple Iris tasks. ``instances`` starts independent servers behind
-    Marin's inference broker.
+    Marin's inference broker. ``levanter_config`` supplies engine settings for Levanter.
     The remaining typed vLLM fields map onto command-line flags or process settings.
     ``hf_hub_disable_xet`` selects regular HTTP for the worker's Hugging Face weight mirror when Xet
     is rate-limited. ``vllm_extra_args`` is the escape hatch for flags without a typed field.
@@ -95,6 +97,7 @@ class ServeConfig:
     backend: ServeBackend = ServeBackend.VLLM
     tensor_parallel_size: int | None = None
     data_parallel_size: int | None = None
+    levanter_config: LevanterEngineConfig | None = field(default=None, metadata={"fingerprint_omit_value": None})
     pipeline_parallel_size: int = 1
     pipeline_layer_partition: tuple[int, ...] = field(default=(), metadata={"fingerprint_omit_value": ()})
     instances: int = 1
@@ -115,6 +118,7 @@ class ServeConfig:
     vllm_source: VllmSource | None = None
     vllm_version: str | None = None
     vllm_nightly: UpstreamVllmNightly | None = field(default=None, metadata={"fingerprint_omit_value": None})
+    vllm_release: str | None = field(default=None, metadata={"fingerprint_omit_value": None})
     vllm_plugin_requirements: tuple[str, ...] = ()
     object_store_load_mode: ObjectStoreLoadMode = ObjectStoreLoadMode.STREAM
     vllm_extra_args: tuple[str, ...] = ()
@@ -129,16 +133,28 @@ class ServeConfig:
             raise ValueError("vllm_version requires vllm_source=upstream")
         if self.vllm_nightly is not None and self.vllm_version is None:
             raise ValueError("vllm_nightly requires the exact vllm_version its commit index publishes")
+        if self.vllm_release is not None:
+            if self.vllm_source not in (None, VllmSource.MARIN_FORK):
+                raise ValueError("vllm_release names a Marin fork release and requires vllm_source=marin_fork")
+            vllm_gpu_release(self.vllm_release)
         if self.backend is not ServeBackend.VLLM and (self.vllm_source is not None or self.vllm_plugin_requirements):
             raise ValueError("vLLM source and plugins require the vLLM backend")
         if self.pipeline_parallel_size < 1:
             raise ValueError("pipeline_parallel_size must be >= 1")
         if self.instances < 1:
             raise ValueError("instances must be >= 1")
+        if self.levanter_config is not None and self.backend is not ServeBackend.LEVANTER:
+            raise ValueError("levanter_config requires the Levanter backend")
         for name in ("tensor_parallel_size", "data_parallel_size"):
             value = getattr(self, name)
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be positive")
+        if (
+            self.backend is ServeBackend.LEVANTER
+            and self.data_parallel_size is not None
+            and self.tensor_parallel_size is None
+        ):
+            raise ValueError("Levanter data_parallel_size requires an explicit tensor_parallel_size")
         if self.pipeline_parallel_size > 1:
             if self.backend is not ServeBackend.VLLM:
                 raise ValueError("pipeline parallelism requires the vLLM backend")

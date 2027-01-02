@@ -37,6 +37,7 @@ from marin.inference.config import (
     VllmSource,
 )
 from marin.inference.vllm_backend import vllm_launcher
+from marin.inference.vllm_gpu_releases import vllm_gpu_release
 from marin.inference.vllm_server import IsolatedCudaVllm, IsolatedTpuVllm, VllmType
 
 logger = logging.getLogger(__name__)
@@ -267,7 +268,9 @@ def _vllm_engine_config(
 ) -> VllmEngineConfig:
     """Build the evaluation engine settings shared by GPU and TPU workers."""
     launcher = VllmLauncherType.CUDA if platform is Platform.GPU else VllmLauncherType.TPU
-    if platform is Platform.TPU and (serve.vllm_source is not None or serve.vllm_plugin_requirements):
+    if platform is Platform.TPU and (
+        serve.vllm_source is not None or serve.vllm_plugin_requirements or serve.vllm_release is not None
+    ):
         raise ValueError("model-specific vLLM source and plugins require GPU serving")
     source = serve.vllm_source or (VllmSource.MARIN_FORK if platform is Platform.GPU else VllmSource.UPSTREAM)
     return VllmEngineConfig(
@@ -275,6 +278,7 @@ def _vllm_engine_config(
         source=source,
         version=serve.vllm_version,
         nightly=serve.vllm_nightly,
+        release=vllm_gpu_release(serve.vllm_release) if serve.vllm_release is not None else None,
         extra_requirements=serve.vllm_plugin_requirements,
         startup_timeout_seconds=ENDPOINT_READY_TIMEOUT_SECONDS,
         max_num_batched_tokens=(
@@ -385,18 +389,6 @@ def inference_config_for_model(
             disk=disk,
             regions=regions,
         )
-        if serve.backend is ServeBackend.VLLM:
-            engine: VllmEngineConfig | LevanterEngineConfig = _vllm_engine_config(
-                serve, accelerator.platform, extra_args
-            )
-            environment = create_environment(
-                setup_scripts=[default_setup_script(packages=["marin-core"])],
-                env_vars={**worker_env, **vllm_environment_variables},
-                secret_refs=list(secret_refs),
-            )
-        else:
-            engine = LevanterEngineConfig()
-            environment = create_environment(extras=["gpu"], env_vars=worker_env, secret_refs=list(secret_refs))
     else:
         if accelerator.tpu_type is None:
             raise ValueError("TPU accelerator choice requires tpu_type")
@@ -407,11 +399,20 @@ def inference_config_for_model(
             disk=disk,
             regions=regions,
         )
-        if serve.backend is ServeBackend.VLLM:
-            engine = _vllm_engine_config(serve, accelerator.platform, extra_args)
-            environment = create_environment(extras=["tpu"], env_vars=worker_env, secret_refs=list(secret_refs))
+
+    if serve.backend is ServeBackend.LEVANTER:
+        engine: VllmEngineConfig | LevanterEngineConfig = serve.levanter_config or LevanterEngineConfig()
+        extra = "gpu" if accelerator.platform is Platform.GPU else "tpu"
+        environment = create_environment(extras=[extra], env_vars=worker_env, secret_refs=list(secret_refs))
+    else:
+        engine = _vllm_engine_config(serve, accelerator.platform, extra_args)
+        if accelerator.platform is Platform.GPU:
+            environment = create_environment(
+                setup_scripts=[default_setup_script(packages=["marin-core"])],
+                env_vars={**worker_env, **vllm_environment_variables},
+                secret_refs=list(secret_refs),
+            )
         else:
-            engine = LevanterEngineConfig()
             environment = create_environment(extras=["tpu"], env_vars=worker_env, secret_refs=list(secret_refs))
 
     return RemoteInferenceConfig(

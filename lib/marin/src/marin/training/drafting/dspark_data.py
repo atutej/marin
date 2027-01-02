@@ -492,10 +492,14 @@ def _prompt_fraction(prompt: np.ndarray) -> float:
     return int.from_bytes(digest, "little") / 2 ** (8 * PROMPT_HASH_BYTES)
 
 
-def _holdout_key(input_ids: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """The tokens before the first supervised one, or the row's opening tokens when it is supervised from the start."""
+def untrained_prefix_length(mask: np.ndarray) -> int:
+    """The tokens before the first supervised one, or ``HOLDOUT_KEY_TOKENS`` when a row is supervised from the start."""
     first = int(np.argmax(mask))
-    return input_ids[:first] if first else input_ids[:HOLDOUT_KEY_TOKENS]
+    return first or HOLDOUT_KEY_TOKENS
+
+
+def _holdout_key(input_ids: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    return input_ids[: untrained_prefix_length(mask)]
 
 
 def _store_exemplar(fmt: LmDatasetFormatBase) -> dict[str, np.ndarray]:
@@ -733,7 +737,7 @@ def _write_masked_dataset(prepared: Path, train_rows: RowSource, validation_rows
     return PreparedSplits.from_counts(len(train), len(val))
 
 
-def _publish_prepared(output: str, write: Callable[[Path], PreparedSplits]) -> None:
+def publish_prepared(output: str, write: Callable[[Path], PreparedSplits]) -> None:
     """Build the Arrow dataset in a scratch directory and upload it with its split sizes."""
     destination = StoragePath(output) / PREPARED_DIR
     with TemporaryDirectory(prefix="dspark-prepare-") as directory:
@@ -762,7 +766,7 @@ def prepare_data(
     _, tokenizer = _teacher_inputs(StoragePath(teacher) / teacher_subdirectory, config, tokenizer_source)
     train_files, val_files = inspect_mix(StoragePath(mix))
     processor = ChatProcessor(tokenizer)
-    _publish_prepared(
+    publish_prepared(
         output,
         lambda prepared: _write_masked_dataset(
             prepared,
@@ -804,4 +808,4 @@ def prepare_store_data(
     if eos_token_id is None:
         raise ValueError("The tokenizer needs an EOS token")
 
-    _publish_prepared(output, lambda prepared: _write_store_dataset(prepared, plan, eos_token_id, config))
+    publish_prepared(output, lambda prepared: _write_store_dataset(prepared, plan, eos_token_id, config))

@@ -42,6 +42,7 @@ from experiments.post_training.drafting.dspark_recipe import (
 _RECIPE_VERSION = "2026.11.24"
 _MOCHI_CHECKPOINT_VERSION = "2026.11.25"
 _MOCHI_LIVE_VERSION = "2026.12.22"
+_ROLLOUT_VERSION = "2026.12.30"
 
 
 def _adopt_input(source: str, *, version: str | None = None) -> ArtifactStep:
@@ -73,9 +74,10 @@ def _hub_model(source: str) -> ModelConfig:
 def artifacts(
     config: OfflineDSpark, *, teacher: ArtifactStep, mix: ArtifactStep | None
 ) -> tuple[ArtifactStep, ArtifactStep[DSparkExport]]:
-    """Bind the prepared dataset and published DSpark draft artifact.
+    """Bind the dataset the draft trains on and the published DSpark draft artifact.
 
-    ``mix`` is the completed chat mix, and is absent when the recipe reads tokenized stores.
+    ``mix`` is the completed chat mix, and is absent when the recipe reads tokenized stores. With a rollout, the
+    dataset is the prepared rows with replies the teacher generated.
     """
 
     require_supported_vllm_release()
@@ -107,8 +109,20 @@ def artifacts(
             mix=mix,
             config=recipe.data,
         )
-    fingerprint = prepared.fingerprint()
-    prepared = replace(prepared, name=f"{prepared.name}/{fingerprint}", expected_fingerprint=fingerprint)
+    prepared = _versioned(prepared)
+    if config.rollout is not None:
+        prepared = _versioned(
+            mochi.rollout_step(
+                teacher,
+                config.teacher.relative_path,
+                prepared,
+                recipe,
+                config.rollout.sampling,
+                config.rollout.train_rows,
+                config.rollout.serving,
+                _ROLLOUT_VERSION,
+            )
+        )
 
     if config.hidden_states is HiddenStateSource.CACHED_ACTIVATIONS:
         draft = mochi.checkpoint_step(
@@ -142,8 +156,13 @@ def artifacts(
             prepared=prepared,
             recipe=recipe,
         )
-    fingerprint = draft.fingerprint()
-    return prepared, replace(draft, name=f"{draft.name}/{fingerprint}", expected_fingerprint=fingerprint)
+    return prepared, _versioned(draft)
+
+
+def _versioned[T](step: ArtifactStep[T]) -> ArtifactStep[T]:
+    """Name a step by its fingerprint, so a changed config writes a new output."""
+    fingerprint = step.fingerprint()
+    return replace(step, name=f"{step.name}/{fingerprint}", expected_fingerprint=fingerprint)
 
 
 def _resolve_recipe(config: str | None, preset: str | None, prefix: str) -> tuple[OfflineDSpark, ArtifactStep | None]:
@@ -239,12 +258,13 @@ def main(
 ) -> None:
     """Plan, prepare, and run offline DSpark training on Iris."""
 
-    requires_iris = stage in ("prefill", "train")
-    if requires_iris and "IRIS_TASK_ID" not in os.environ:
-        raise click.UsageError(f"Submit the {stage} stage through Iris")
     configure_coreweave_s3()
     prefix = marin_prefix()
     recipe, mix = _resolve_recipe(config, preset, prefix)
+    # A rollout serves the teacher as Iris jobs.
+    requires_iris = stage in ("prefill", "train") or (stage == "prepare" and recipe.rollout is not None)
+    if requires_iris and "IRIS_TASK_ID" not in os.environ:
+        raise click.UsageError(f"Submit the {stage} stage through Iris")
     if requires_iris:
         _validate_training_locations(recipe, prefix)
     if (

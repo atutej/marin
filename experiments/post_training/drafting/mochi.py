@@ -20,15 +20,19 @@ from time import monotonic
 
 import requests
 from datasets import Dataset, load_from_disk
+from iris.client.client import iris_ctx
 from iris.rpc import job_pb2
 from marin.evaluation.eval_env import EVAL_RUNTIME_ENV_KEYS, env_vars_from_keys
 from marin.evaluation.hardware import Platform
 from marin.evaluation.serving_config import inference_config_for_model
+from marin.execution.artifact import Artifact
 from marin.execution.fingerprint import canonical_json
 from marin.execution.lazy import ArtifactStep, StepContext, artifact_identity, lower
 from marin.execution.step_runner import StepRunner
 from marin.external_dependencies import VLLM_GPU_RELEASE
+from marin.inference.backend import OPENAI_API_SUFFIX
 from marin.inference.config import InferenceModelConfig, RemoteInferenceConfig, ServingGeometry
+from marin.inference.iris import RemoteInferenceSession, remote_inference
 from marin.inference.iris_vllm import (
     IrisVllmLaunch,
     iris_vllm_followers,
@@ -63,6 +67,14 @@ from marin.training.drafting.dspark_distillation import (
     train_cached_draft,
     train_live_draft,
 )
+from marin.training.drafting.dspark_rollout import (
+    Generate,
+    RolloutSampling,
+    completion_generator,
+    limited,
+    recovering,
+    roll_out_prepared,
+)
 from marin.training.drafting.trainer_gang import (
     INPUTS_ENDPOINT,
     ONE_NODE,
@@ -72,6 +84,7 @@ from marin.training.drafting.trainer_gang import (
     trainer_task,
     wait_for_published,
 )
+from openai import AsyncOpenAI
 from rigging.filesystem.buckets import filesystem_for
 from rigging.filesystem.cluster_config import marin_temp_bucket
 from rigging.filesystem.storage_path import StoragePath
@@ -113,6 +126,14 @@ _LIVE_TEACHER_ENTRY = "mochi-sft-step400407"
 # whole 32K-token steps run out of memory at EP8 and EP32.
 _LIVE_PREFILL_CHUNK = 8192
 _LIVE_MAX_NUM_SEQS = 8
+# Generation needs no memory for hidden-state extraction.
+# A 32K-token reply at a few tokens per second per sequence stays within an hour.
+_ROLLOUT_REQUEST_TIMEOUT = 3600
+_ROLLOUT_REQUEST_RETRIES = 8
+# Tries of one request, with a wait for the teacher to restart and reload its weights after each failed try.
+_ROLLOUT_TEACHER_ATTEMPTS = 6
+_ROLLOUT_SERVING = "rollout_serving"
+_UNUSED_API_KEY = "unused"
 
 
 class Sample(StrEnum):
@@ -268,6 +289,136 @@ def live_teacher_inference(teacher: str, recipe: DraftRecipe) -> RemoteInference
         env_vars=env_vars_from_keys(EVAL_RUNTIME_ENV_KEYS),
         priority=job_pb2.PRIORITY_BAND_INHERIT,
     )
+
+
+@dataclass(frozen=True)
+class RolloutServing:
+    """How many Mochi teachers generate a rollout and how many requests each serves at once.
+
+    These choices do not change which replies are sampled, so they stay out of the rollout's identity.
+    """
+
+    teacher_replicas: int
+    teacher_jobs: int
+    requests_per_job: int
+
+
+@dataclass(frozen=True)
+class MochiRollout:
+    """Inputs of one rollout step: the prepared rows whose replies the teacher writes again."""
+
+    output: str
+    teacher: str
+    teacher_identity: str
+    prepared: str
+    max_sequence_length: int
+    vocab_size: int
+    sampling: RolloutSampling
+    train_rows: int
+    serving: RolloutServing
+
+
+def rollout_step(
+    teacher: ArtifactStep,
+    teacher_subdirectory: str,
+    prepared: ArtifactStep,
+    recipe: DraftRecipe,
+    sampling: RolloutSampling,
+    train_rows: int,
+    serving: RolloutServing,
+    version: str,
+) -> ArtifactStep:
+    """Bind a Mochi rollout of the prepared rows, a prepared dataset in the same layout."""
+
+    identity = artifact_identity(teacher)
+
+    def config(ctx: StepContext) -> MochiRollout:
+        return MochiRollout(
+            output=ctx.output_path,
+            teacher=str(StoragePath(ctx.artifact_path(teacher)) / teacher_subdirectory),
+            teacher_identity=identity,
+            prepared=ctx.artifact_path(prepared),
+            max_sequence_length=recipe.data.max_sequence_length,
+            vocab_size=recipe.data.shape.vocab_size,
+            sampling=sampling,
+            train_rows=train_rows,
+            serving=ctx.runtime_arg(_ROLLOUT_SERVING),
+        )
+
+    return ArtifactStep(
+        name="dspark/rollout/mochi",
+        version=version,
+        artifact_type=Artifact,
+        run=_roll_out,
+        build_config=config,
+        deps=(teacher, prepared),
+        runtime_args={_ROLLOUT_SERVING: serving},
+    )
+
+
+def _rollout_inference(teacher: str, serving: RolloutServing, max_sequence_length: int) -> RemoteInferenceConfig:
+    """Serve Mochi with the catalog's decode settings, full decode CUDA graphs included, for generating replies."""
+
+    entry = models()[_LIVE_TEACHER_ENTRY]
+    serve = replace(
+        entry.serve,
+        data_parallel_size=serving.teacher_replicas,
+        max_model_len=max_sequence_length + 1,
+        max_num_seqs=serving.requests_per_job,
+        tool_call_parser=None,
+        reasoning_parser=None,
+    )
+    model = replace(entry, location=teacher, serve=serve)
+    return inference_config_for_model(
+        model,
+        MARIN_EVAL_HARDWARE.select(model, Platform.GPU, override=None),
+        env_vars=env_vars_from_keys(EVAL_RUNTIME_ENV_KEYS),
+        priority=job_pb2.PRIORITY_BAND_INHERIT,
+    )
+
+
+def _teacher_connection(session: RemoteInferenceSession, temperature: float) -> Generate:
+    """Wait for a rollout teacher to serve, then generate at the address it serves from now.
+
+    A preempted teacher restarts on another worker, so the address resolved at launch goes stale.
+    """
+    session.wait_until_ready()
+    address = iris_ctx().client.resolve_endpoint(session.endpoint_name).rstrip("/")
+    client = AsyncOpenAI(
+        base_url=f"{address}{OPENAI_API_SUFFIX}",
+        api_key=_UNUSED_API_KEY,
+        timeout=_ROLLOUT_REQUEST_TIMEOUT,
+        max_retries=_ROLLOUT_REQUEST_RETRIES,
+    )
+    return completion_generator(client, session.model.endpoint.model, temperature)
+
+
+def _roll_out(config: MochiRollout) -> None:
+    serving = config.serving
+    inference = _rollout_inference(config.teacher, serving, config.max_sequence_length)
+    with ExitStack() as stack:
+        sessions = [stack.enter_context(remote_inference(inference)) for _ in range(serving.teacher_jobs)]
+        for session in sessions:
+            session.wait_until_ready()
+        generators = [
+            limited(
+                recovering(
+                    partial(_teacher_connection, session, config.sampling.temperature), _ROLLOUT_TEACHER_ATTEMPTS
+                ),
+                serving.requests_per_job,
+            )
+            for session in sessions
+        ]
+        roll_out_prepared(
+            source=config.prepared,
+            output=config.output,
+            generators=generators,
+            requests=serving.teacher_jobs * serving.requests_per_job,
+            sampling=config.sampling,
+            train_rows=config.train_rows,
+            max_sequence_length=config.max_sequence_length,
+            vocab_size=config.vocab_size,
+        )
 
 
 def _train_live(config: MochiTraining) -> DSparkExport:
